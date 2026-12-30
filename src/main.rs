@@ -948,9 +948,11 @@ impl App {
                 let (a, b) = (r.start.saturating_sub(12), (r.end + 12).min(self.list.len()));
                 let mut idx: Vec<usize> = (a..b).collect();
                 idx.sort_by_key(|&i| i.abs_diff(self.cur));
-                self.thumbs.want(idx.iter().map(|&i| self.list[i].clone()).collect());
+                self.thumbs.want(idx.iter().map(|&i| self.list[i].clone()).collect(), &self.list, self.cur);
                 if self.thumb_bmps.len() > 400 {
-                    let keep: std::collections::HashSet<_> = idx.iter().map(|&i| &self.list[i].path).collect();
+                    // Die Umgebung behalten, sonst muessten beim Zurueckscrollen alle auf einmal neu entstehen.
+                    let (a, b) = (r.start.saturating_sub(120), (r.end + 120).min(self.list.len()));
+                    let keep: std::collections::HashSet<_> = self.list[a..b].iter().map(|i| &i.path).collect();
                     self.thumb_bmps.retain(|p, _| keep.contains(p));
                 }
                 self.thumb_range = r;

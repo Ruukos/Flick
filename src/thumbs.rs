@@ -1,10 +1,10 @@
 //! Vorschaubilder fuer die Galerieleiste. Quelle ist der Vorschau-Cache von Windows.
 use crate::decode::{wide, Decoder, Raw};
 use crate::shell::{Item, Kind};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
@@ -14,8 +14,11 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-/// Mehr Vorschaubilder bleiben nicht im Grafikspeicher.
-const MAX: usize = 600;
+/// So viel Grafikspeicher duerfen die Vorschaubilder belegen. Das reicht je nach Bildschirmskalierung
+/// fuer rund 1700 bis 7000 Stueck.
+const BUDGET: usize = 192 << 20;
+/// Erst wenn die Leiste so lange nichts Neues braucht, wird der Rest des Ordners vorbereitet.
+const IDLE: Duration = Duration::from_millis(200);
 
 pub enum Thumb {
     Loading,
@@ -28,6 +31,14 @@ struct State {
     /// Was die Leiste gerade braucht, das Wichtigste zuerst.
     want: Vec<Item>,
     map: HashMap<PathBuf, Thumb>,
+    asked: Option<Instant>,
+    /// Ganzer Ordner und aktuelle Position, fuer die Vorbereitung im Hintergrund.
+    list: Arc<Vec<Item>>,
+    cur: usize,
+    /// So viele Plaetze um cur herum sind schon geprueft.
+    done: usize,
+    /// Im Hintergrund arbeitet nur ein Thread, die anderen bleiben fuer Sichtbares frei.
+    busy: bool,
 }
 
 pub struct Thumbs {
@@ -36,25 +47,30 @@ pub struct Thumbs {
     hwnd: usize,
     /// Kantenlaenge in Pixeln.
     size: u32,
+    max: usize,
 }
 
 impl Thumbs {
     pub fn start(cache: &'static crate::cache::Cache, hwnd: usize, size: u32) -> &'static Thumbs {
         let t: &'static Thumbs =
-            Box::leak(Box::new(Thumbs { st: Mutex::default(), cv: Condvar::new(), hwnd, size }));
-        for _ in 0..3 {
+            Box::leak(Box::new(Thumbs { st: Mutex::default(), cv: Condvar::new(), hwnd, size, max: limit(size) }));
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        for _ in 0..(cores / 2).clamp(3, 6) {
             std::thread::spawn(move || t.worker(&cache.dev));
         }
         t
     }
 
-    pub fn want(&self, items: Vec<Item>) {
+    pub fn want(&self, items: Vec<Item>, list: &Arc<Vec<Item>>, cur: usize) {
         let mut st = self.st.lock().unwrap();
-        if st.map.len() > MAX {
-            let keep: std::collections::HashSet<&Path> = items.iter().map(|i| i.path.as_path()).collect();
+        if st.map.len() > self.max {
+            // Nur weit Entferntes freigeben, die Umgebung bleibt beim Hin- und Herscrollen erhalten.
+            let keep: HashSet<&Path> = near(list.len(), cur, self.max).map(|i| list[i].path.as_path()).collect();
             st.map.retain(|p, t| matches!(t, Thumb::Loading) || keep.contains(p.as_path()));
         }
         st.want = items;
+        st.asked = Some(Instant::now());
+        (st.list, st.cur, st.done) = (list.clone(), cur, 0);
         drop(st);
         self.cv.notify_all();
     }
@@ -76,10 +92,31 @@ impl Thumbs {
         let Ok(dec) = Decoder::new(dev) else { return };
         let mut st = self.st.lock().unwrap();
         loop {
-            let Some(it) = st.want.iter().find(|i| !st.map.contains_key(&i.path)).cloned() else {
+            let mut back = false;
+            let mut next = st.want.iter().find(|i| !st.map.contains_key(&i.path)).cloned();
+            if next.is_none() && !st.busy && st.asked.is_some() {
+                let idle = st.asked.map_or(IDLE, |t| t.elapsed());
+                if idle < IDLE {
+                    st = self.cv.wait_timeout(st, IDLE - idle).unwrap().0;
+                    continue;
+                }
+                match st.prepare(self.max) {
+                    Search::Found(it) => (next, back) = (Some(it), true),
+                    // Zwischendurch freigeben, damit das Zeichnen nicht warten muss.
+                    Search::More => {
+                        drop(st);
+                        std::thread::yield_now();
+                        st = self.st.lock().unwrap();
+                        continue;
+                    }
+                    Search::Done => {}
+                }
+            }
+            let Some(it) = next else {
                 st = self.cv.wait(st).unwrap();
                 continue;
             };
+            st.busy |= back;
             st.map.insert(it.path.clone(), Thumb::Loading);
             drop(st);
             let raw = unsafe { from_shell(&it.path, self.size) }.or_else(|_| {
@@ -94,12 +131,67 @@ impl Thumbs {
             if let Err(e) = &tex {
                 crate::log(|| format!("Vorschau {}: {e}", it.path.display()));
             }
+            crate::log(|| format!("Vorschau fertig{}: {}", if back { " (Vorrat)" } else { "" }, it.path.display()));
             st = self.st.lock().unwrap();
+            if back {
+                st.busy = false;
+            }
+            let shown = st.want.iter().any(|i| i.path == it.path);
             st.map.insert(it.path, tex.map_or(Thumb::Failed, |t| Thumb::Ready(t, Instant::now())));
-            unsafe {
-                let _ = PostMessageW(Some(HWND(self.hwnd as _)), crate::WM_THUMB, WPARAM(0), LPARAM(0));
+            if shown {
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(self.hwnd as _)), crate::WM_THUMB, WPARAM(0), LPARAM(0));
+                }
             }
         }
+    }
+}
+
+enum Search {
+    Found(Item),
+    More,
+    Done,
+}
+
+impl State {
+    /// Sucht vom aktuellen Bild nach aussen das naechste, das noch keine Vorschau hat.
+    fn prepare(&mut self, max: usize) -> Search {
+        let n = near(self.list.len(), self.cur, max).len();
+        let end = (self.done + 64).min(n);
+        for k in self.done..end {
+            self.done = k + 1;
+            let it = &self.list[outward(self.list.len(), self.cur, k)];
+            if !self.map.contains_key(&it.path) {
+                return Search::Found(it.clone());
+            }
+        }
+        if end < n { Search::More } else { Search::Done }
+    }
+}
+
+/// So viele Vorschaubilder dieser Kantenlaenge passen in den Speicherrahmen.
+fn limit(size: u32) -> usize {
+    (BUDGET / (size as usize * size as usize * 4).max(1)).clamp(400, 8000)
+}
+
+/// Bereich um cur, der im Speicher bleibt. Kleiner als max, damit nicht staendig aufgeraeumt wird.
+fn near(len: usize, cur: usize, max: usize) -> std::ops::Range<usize> {
+    let n = (max * 4 / 5).min(len);
+    let a = cur.saturating_sub(n / 2).min(len - n);
+    a..a + n
+}
+
+/// k-ter Platz vom aktuellen aus, abwechselnd davor und danach. Am Rand geht es einseitig weiter.
+fn outward(len: usize, cur: usize, k: usize) -> usize {
+    let cur = cur.min(len.saturating_sub(1));
+    let (left, right) = (cur, len.saturating_sub(cur + 1));
+    let both = left.min(right);
+    if k <= 2 * both {
+        if k % 2 == 1 { cur + k.div_ceil(2) } else { cur - k / 2 }
+    } else if left > right {
+        cur - (k - both)
+    } else {
+        cur + (k - both)
     }
 }
 
@@ -204,5 +296,34 @@ fn finish(px: &mut [u8], size: u32, video: bool) {
             let a = (0.5 - d).clamp(0.0, 1.0);
             p.iter_mut().for_each(|c| *c = (*c as f32 * a) as u8);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vorrat_deckt_genau_die_umgebung_ab() {
+        for (len, max) in [(1, 10), (7, 10), (50, 20), (5000, 2000)] {
+            for cur in [0, 1, len / 3, len / 2, len - 1] {
+                let cur = cur.min(len - 1);
+                let r = near(len, cur, max);
+                assert!(r.contains(&cur) && r.end <= len && r.len() <= max);
+                assert_eq!(outward(len, cur, 0), cur);
+                let mut all: Vec<_> = (0..r.len()).map(|k| outward(len, cur, k)).collect();
+                // Gerade Anzahlen koennen am Rand um einen Platz verschoben sein.
+                assert!(all.iter().all(|&i| i + 1 >= r.start && i <= r.end && i < len), "{len} {cur} {max}");
+                all.sort();
+                all.dedup();
+                assert_eq!(all.len(), r.len());
+            }
+        }
+        assert_eq!(near(0, 0, 100), 0..0);
+    }
+
+    #[test]
+    fn speicherrahmen() {
+        assert!(limit(84) > 6000 && limit(126) > 3000 && limit(168) > 1600);
     }
 }

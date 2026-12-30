@@ -67,6 +67,7 @@ Flick uses the decoders built into Windows. JPEG, PNG, GIF (animated), BMP, TIFF
 - Decoding runs in parallel with window and GPU startup.
 - JPEGs are scaled down to screen size while they are being decompressed; full resolution is only loaded when you zoom in.
 - Up to 8 files ahead in the scroll direction are kept ready on the GPU, for videos the first frame.
+- Gallery thumbnails for the whole folder are prepared in the background as soon as the gallery is used, and stay in memory (up to 192 MB). Very large folders keep the area around the current file.
 - Videos use the hardware decoder and Direct3D 11. Nothing is drawn unless something changes.
 
 ## Building from source
