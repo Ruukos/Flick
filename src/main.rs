@@ -86,8 +86,6 @@ struct Gfx {
     target: Option<ID2D1Bitmap1>,
     #[allow(dead_code)] // haelt die Verbindung zum Fenster
     dcomp: Option<(IDCompositionDevice, IDCompositionTarget, IDCompositionVisual)>,
-    /// Deckkraft des ganzen Inhalts, rechnet Windows selbst.
-    fader: Option<IDCompositionEffectGroup>,
     /// Kann der Hintergrund durchscheinen?
     alpha: bool,
     ctx: ID3D11DeviceContext,
@@ -275,11 +273,6 @@ impl Gfx {
                 }
             };
             let alpha = dcomp.is_some();
-            let fader = dcomp.as_ref().and_then(|(dc, _, v)| {
-                let g = dc.CreateEffectGroup().ok()?;
-                v.SetEffect(&g).ok()?;
-                Some(g)
-            });
             let _ = dxgi.SetMaximumFrameLatency(1);
             let _ = fac.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
@@ -289,18 +282,9 @@ impl Gfx {
             let brush = d2d.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let text = text_format(&dwrite, dpi)?;
-            let mut g = Gfx { target: None, dcomp, fader, alpha, ctx, d2d, swap, brush, text, dwrite, mgr: None, dev };
+            let mut g = Gfx { target: None, dcomp, alpha, ctx, d2d, swap, brush, text, dwrite, mgr: None, dev };
             g.make_target()?;
             Ok(g)
-        }
-    }
-
-    fn set_opacity(&self, o: f32) {
-        if let (Some(g), Some((dc, ..))) = (&self.fader, &self.dcomp) {
-            unsafe {
-                let _ = g.SetOpacity2(o);
-                let _ = dc.Commit();
-            }
         }
     }
 
@@ -663,6 +647,22 @@ impl App {
             } else {
                 Backdrop::Black.tint()
             };
+            // Blende: alles in eine Ebene zeichnen und diese mit Deckkraft auftragen. Ausserhalb der Blende
+            // laeuft hier nichts Zusaetzliches. Eine IDCompositionEffectGroup am Visual ist tabu:
+            // sie ist der Verdacht, warum 0.7.0 und 0.7.1 auf Windows 11 nicht mehr durchsichtig waren.
+            let fading = self.opacity < 1.0;
+            if fading {
+                d.Clear(Some(&rgba(0.0, 0.0, 0.0, if self.gfx.alpha { 0.0 } else { 1.0 })));
+                let all = D2D_RECT_F { left: 0.0, top: 0.0, right: self.size.0, bottom: self.size.1 };
+                let layer = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: all,
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: self.opacity,
+                    ..Default::default()
+                };
+                d.PushLayer(&layer, None);
+            }
             d.Clear(Some(&rgba(cr, cg, cb, ca)));
             let bmp = match (&self.vsurf, &self.shown) {
                 (Some(v), _) => Some((v.bmp.clone(), v.w as f32, v.h as f32)),
@@ -735,11 +735,8 @@ impl App {
                 self.draw_volume(&d)?;
                 self.draw_bar(&d);
             }
-            if self.opacity < 1.0 && self.gfx.fader.is_none() {
-                // Ohne DirectComposition nach Schwarz blenden.
-                self.gfx.brush.SetColor(&rgba(0.0, 0.0, 0.0, 1.0 - self.opacity));
-                let r = D2D_RECT_F { left: 0.0, top: 0.0, right: self.size.0, bottom: self.size.1 };
-                d.FillRectangle(&r, &self.gfx.brush);
+            if fading {
+                d.PopLayer();
             }
             d.EndDraw(None, None)?;
             self.gfx.swap.Present(1, DXGI_PRESENT(0)).ok()?;
@@ -1118,7 +1115,6 @@ impl App {
             l.set_opacity(o);
         }
         self.opacity = o;
-        self.gfx.set_opacity(o);
         self.dirty = true;
     }
 
@@ -1510,7 +1506,7 @@ impl App {
         set(w!("Repeat"), self.repeat as u32);
         set(w!("Sort"), index(&SORTS, self.sort));
         set(w!("Descending"), self.desc as u32);
-        set(w!("Backdrop"), index(&BACKDROPS, self.backdrop));
+        set(w!("Background"), index(&BACKDROPS, self.backdrop));
         set(w!("Gallery"), index(&MODES, self.strip.mode));
         let mut r = self.restore;
         unsafe {
@@ -2200,7 +2196,7 @@ fn run() -> Result<()> {
         let dpi = dx as f32 / 96.0;
         let gfx = Gfx::new(cache, hwnd, w as u32, h as u32, dpi)?;
         let list = Arc::new(vec![first.clone()]);
-        let back = setting(&BACKDROPS, w!("Backdrop"));
+        let back = setting(&BACKDROPS, w!("Background"));
         let mut acrylic = None;
         backdrop::apply(hwnd, back, &mut acrylic);
         let now = Instant::now();

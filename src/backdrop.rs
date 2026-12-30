@@ -4,7 +4,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Foundation::{IPropertyValue, PropertyValue};
 use windows::Graphics::Effects::*;
-use windows::System::DispatcherQueueController;
+use windows::System::{DispatcherQueue, DispatcherQueueController};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::System::LibraryLoader::*;
@@ -17,11 +17,12 @@ use windows_numerics::Vector2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Backdrop {
+    /// SetWindowCompositionAttribute: undokumentiert, lief bei 0.3 bis 0.6 auf Windows 11.
     Acrylic,
     Transparent,
     Black,
-    /// Acryl ueber die undokumentierte Schnittstelle, Standard bis 0.7.0.
-    Classic,
+    /// Offizielle Schnittstelle Windows.UI.Composition als eigene Ebene hinter dem Bild.
+    Layered,
 }
 
 pub const BACKDROPS: [(Backdrop, &str); 4] =
@@ -29,14 +30,14 @@ pub const BACKDROPS: [(Backdrop, &str); 4] =
         (Backdrop::Acrylic, "Acryl"),
         (Backdrop::Transparent, "Transparent"),
         (Backdrop::Black, "Schwarz"),
-        (Backdrop::Classic, "Acryl (bisherige Methode)"),
+        (Backdrop::Layered, "Acryl (Windows-Komposition)"),
     ];
 
 impl Backdrop {
     /// Toenung ueber dem, was Windows hinter dem Fenster zeigt.
     pub fn tint(self) -> [f32; 4] {
         match self {
-            Backdrop::Acrylic | Backdrop::Classic => [0.06, 0.06, 0.06, 0.30],
+            Backdrop::Acrylic | Backdrop::Layered => [0.06, 0.06, 0.06, 0.30],
             Backdrop::Transparent => [0.0, 0.0, 0.0, 0.40],
             Backdrop::Black => [0.0, 0.0, 0.0, 1.0],
         }
@@ -62,38 +63,43 @@ pub fn round_corners(hwnd: HWND, on: bool) {
     }
 }
 
-/// Acryl kommt aus der offiziellen Schnittstelle Windows.UI.Composition und liegt als eigene Ebene
-/// hinter dem Bild. Klappt das nicht, springt der alte, undokumentierte Weg ein.
 /// DWMWA_SYSTEMBACKDROP_TYPE bleibt hinter DirectComposition-Inhalten unsichtbar (auf Windows 11 ausprobiert).
 pub fn apply(hwnd: HWND, b: Backdrop, layer: &mut Option<Layer>) {
-    let new = b == Backdrop::Acrylic;
-    if new && layer.is_none() {
+    if b != Backdrop::Layered {
+        // Ebene ganz abbauen, damit die anderen Hintergruende ein unberuehrtes Fenster haben.
+        if layer.take().is_some() {
+            let _ = unsafe { attr(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, 0) };
+        }
+    } else if layer.is_none() {
         match Layer::new(hwnd) {
             Ok(l) => *layer = Some(l),
             Err(e) => crate::log(|| format!("Acryl-Ebene nicht verfuegbar: {e}")),
         }
     }
-    if let Some(l) = layer {
-        let _ = l.visual.SetIsVisible(new);
-    }
-    let old = b == Backdrop::Classic || (new && layer.is_none());
+    let old = b == Backdrop::Acrylic || (b == Backdrop::Layered && layer.is_none());
     let ok = unsafe { accent(hwnd, old) };
-    crate::log(|| format!("Hintergrund {b:?}, Ebene: {}, alter Weg: {old} ({ok})", new && layer.is_some()));
+    crate::log(|| format!("Hintergrund {b:?}, Ebene: {}, Accent: {old} ({ok})", layer.is_some()));
 }
 
 /// Die Acryl-Ebene. Die Felder halten die Verbindung zum Fenster.
 pub struct Layer {
     visual: SpriteVisual,
-    _target: DesktopWindowTarget,
-    _compositor: Compositor,
-    _queue: DispatcherQueueController,
+    target: DesktopWindowTarget,
+    compositor: Compositor,
+}
+
+impl Drop for Layer {
+    fn drop(&mut self) {
+        let _ = self.target.Close();
+        let _ = self.compositor.Close();
+    }
 }
 
 impl Layer {
     fn new(hwnd: HWND) -> Result<Layer> {
         unsafe {
             attr(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, 1)?;
-            let queue = dispatcher_queue()?;
+            dispatcher_queue()?;
             let compositor = Compositor::new()?;
             // false: hinter dem eigentlichen Inhalt, der sein eigenes Ziel davor hat.
             let target = compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, false)?;
@@ -109,7 +115,7 @@ impl Layer {
             }
             target.SetRoot(&visual)?;
             crate::log(|| "Acryl-Ebene bereit".into());
-            Ok(Layer { visual, _target: target, _compositor: compositor, _queue: queue })
+            Ok(Layer { visual, target, compositor })
         }
     }
 
@@ -120,7 +126,11 @@ impl Layer {
 
 /// Der Compositor braucht eine Warteschlange auf diesem Thread. Zur Laufzeit geladen,
 /// damit das Programm auch ohne coremessaging.dll startet.
-unsafe fn dispatcher_queue() -> Result<DispatcherQueueController> {
+/// Pro Thread nur eine, deshalb bleibt sie bis zum Programmende bestehen.
+unsafe fn dispatcher_queue() -> Result<()> {
+    if DispatcherQueue::GetForCurrentThread().is_ok() {
+        return Ok(());
+    }
     let dll = LoadLibraryExW(w!("coremessaging.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
     let f = GetProcAddress(dll, s!("CreateDispatcherQueueController")).ok_or(Error::from(E_NOTIMPL))?;
     let f: extern "system" fn(DispatcherQueueOptions, *mut *mut core::ffi::c_void) -> HRESULT = std::mem::transmute(f);
@@ -131,7 +141,8 @@ unsafe fn dispatcher_queue() -> Result<DispatcherQueueController> {
     };
     let mut p = std::ptr::null_mut();
     f(o, &mut p).ok()?;
-    Ok(DispatcherQueueController::from_raw(p))
+    std::mem::forget(DispatcherQueueController::from_raw(p));
+    Ok(())
 }
 
 /// Hintergrund stark weichgezeichnet (Radius wie beim Acryl von Windows 11), auf dunklem Grund,
@@ -211,7 +222,7 @@ impl IGraphicsEffectD2D1Interop_Impl for Effect_Impl {
     }
 }
 
-/// Alter Weg ohne offizielle Dokumentation. Wird nur beim Wechsel gesetzt, nie waehrend der Blende.
+/// Ohne offizielle Dokumentation. Wird nur beim Wechsel gesetzt, nie waehrend der Blende.
 unsafe fn accent(hwnd: HWND, on: bool) -> bool {
     #[repr(C)]
     struct Policy {
