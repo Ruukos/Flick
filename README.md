@@ -90,4 +90,4 @@ On Windows, `cargo build --release` is enough. The release zip is `flick.exe` pl
 
 ## If something goes wrong
 
-If Flick crashes or freezes for more than five seconds, it writes `%LOCALAPPDATA%\Flick\crash.txt`. The file stays on your PC. It lists where the program was and the last file and folder names it opened.
+If Flick crashes or freezes for more than five seconds, it writes `%LOCALAPPDATA%\Flick\crash.txt`. It also keeps a small log of recent sessions in `log.txt` next to it. Both files stay on your PC. They list what the program was doing and the file and folder names it opened. Unregister deletes them. If the connection to the graphics card is lost, Flick restarts itself with the same file.

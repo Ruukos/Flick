@@ -49,6 +49,7 @@ const TABLE: &[(&str, &str)] = &[
     ("Transparent", "Transparent"),
     ("Schwarz", "Black"),
     ("Acryl stark", "Strong acrylic"),
+    ("Die Verbindung zur Grafikkarte ist abgebrochen.", "The connection to the graphics card was lost."),
     ("Einstellungen …", "Settings …"),
     ("Einstellungen", "Settings"),
     ("Dateiname", "File name"),

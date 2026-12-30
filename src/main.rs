@@ -83,20 +83,32 @@ const WAIT_IMAGE: Duration = Duration::from_millis(400);
 const WAIT_VIDEO: Duration = Duration::from_millis(900);
 const CURSOR_HIDE: Duration = Duration::from_millis(1200);
 
+/// Zaehlt Neustarts nach verlorener Grafikverbindung.
+const AGAIN: &str = "FLICK_AGAIN";
+
 static START: OnceLock<Instant> = OnceLock::new();
 static LOG: OnceLock<Option<std::sync::Mutex<std::fs::File>>> = OnceLock::new();
 
-/// Zeitmessung, nur aktiv wenn die Umgebungsvariable FLICK_LOG einen Dateipfad enthaelt.
+/// Protokoll mit Zeitangaben, in der Datei aus der Umgebungsvariable FLICK_LOG oder neben crash.txt. Jede Zeile geht
+/// sofort hinaus: Manche Abstuerze lassen keine Zeit mehr fuer einen Bericht.
 pub fn log(msg: impl FnOnce() -> String) {
     use std::io::Write;
     let f = LOG.get_or_init(|| {
-        std::env::var_os("FLICK_LOG").and_then(|p| std::fs::File::create(p).ok()).map(std::sync::Mutex::new)
+        let f = match std::env::var_os("FLICK_LOG") {
+            Some(p) => std::fs::File::create(p).ok(),
+            None => crash::log_file(),
+        };
+        f.map(std::sync::Mutex::new)
     });
     let t = START.get().map(|s| s.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
     let line = format!("{t:9.1} ms  {}", msg());
     crash::note(&line);
     if let Some(f) = f {
-        let _ = writeln!(f.lock().unwrap(), "{line}");
+        // In einem Stueck, sonst waeren es mehrere Schreibzugriffe.
+        let line = line + "\r\n";
+        if let Ok(mut f) = f.lock() {
+            let _ = f.write_all(line.as_bytes());
+        }
     }
 }
 
@@ -114,7 +126,8 @@ struct Gfx {
     text: IDWriteTextFormat,
     dwrite: IDWriteFactory,
     /// Erst beim ersten Video angelegt, damit Fotos nicht darauf warten.
-    mgr: Option<IMFDXGIDeviceManager>,
+    video: Option<video::Gpu>,
+    video_soon: Option<std::thread::JoinHandle<Result<video::Gpu>>>,
     dev: ID3D11Device,
 }
 
@@ -126,7 +139,7 @@ struct Shown {
 }
 
 struct VideoSurface {
-    tex: ID3D11Texture2D,
+    s: video::Surface,
     bmp: ID2D1Bitmap1,
     w: u32,
     h: u32,
@@ -159,6 +172,8 @@ struct App {
     failed: bool,
     video: Option<Video>,
     vsurf: Option<VideoSurface>,
+    /// So oft ging die Grafikverbindung fuer Videos schon verloren.
+    video_lost: u32,
     gen: usize,
     open_video_at: Option<Instant>,
     last_nav: Option<Instant>,
@@ -287,9 +302,11 @@ impl Gfx {
             // Video-Decoder benutzen dasselbe Geraet aus anderen Threads.
             let _ = ctx.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
             let _ = cache.dev.set(dev.clone());
-            log(|| "GPU bereit".into());
-
             let dxgi: IDXGIDevice1 = dev.cast()?;
+            log(|| {
+                let name = dxgi.GetAdapter().and_then(|a| a.GetDesc()).map(|d| String::from_utf16_lossy(&d.Description));
+                format!("GPU bereit: {}", name.unwrap_or_default().split('\0').next().unwrap_or_default())
+            });
             let fac: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
             let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: w,
@@ -333,7 +350,7 @@ impl Gfx {
             let brush = d2d.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let text = text_format(&dwrite, dpi)?;
-            let mut g = Gfx { target: None, dcomp, alpha, ctx, d2d, swap, brush, text, dwrite, mgr: None, dev };
+            let mut g = Gfx { target: None, dcomp, alpha, ctx, d2d, swap, brush, text, dwrite, video: None, video_soon: None, dev };
             g.make_target()?;
             Ok(g)
         }
@@ -450,6 +467,9 @@ impl App {
         drop(old);
         self.info = None;
         self.forget(&changed);
+        if list.iter().any(|i| i.kind == Kind::Video) {
+            self.prepare_video();
+        }
         self.hdr_folder = list.iter().any(|i| hdr::likely(&i.path));
         self.list = Arc::new(list);
         self.cur = i;
@@ -556,17 +576,24 @@ impl App {
         }
     }
 
-    fn video_manager(&mut self) -> Result<IMFDXGIDeviceManager> {
-        if let Some(m) = &self.gfx.mgr {
-            return Ok(m.clone());
+    /// Legt das Grafikgeraet fuer Videos nebenbei an, bevor das erste gebraucht wird.
+    fn prepare_video(&mut self) {
+        if self.gfx.video.is_none() && self.gfx.video_soon.is_none() {
+            let dev = self.gfx.dev.clone();
+            self.gfx.video_soon = Some(std::thread::spawn(move || unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                video::Gpu::new(&dev)
+            }));
         }
-        decode::ensure_mf();
-        let (mut token, mut mgr) = (0, None);
-        unsafe { MFCreateDXGIDeviceManager(&mut token, &mut mgr)? };
-        let mgr: IMFDXGIDeviceManager = mgr.ok_or(Error::from(E_FAIL))?;
-        unsafe { mgr.ResetDevice(&self.gfx.dev, token)? };
-        self.gfx.mgr = Some(mgr.clone());
-        Ok(mgr)
+    }
+
+    fn video_manager(&mut self) -> Result<IMFDXGIDeviceManager> {
+        if self.gfx.video.is_none() {
+            self.prepare_video();
+            let made = self.gfx.video_soon.take().and_then(|t| t.join().ok());
+            self.gfx.video = Some(made.ok_or(Error::from(E_FAIL))??);
+        }
+        self.gfx.video.as_ref().map(|v| v.mgr.clone()).ok_or(Error::from(E_FAIL))
     }
 
     fn start_video(&mut self) {
@@ -741,32 +768,22 @@ impl App {
         let s = if self.zoom > 1.0 || self.aim.0 > 1.0 { 1.0 } else { (self.size.0.max(self.size.1) / nw.max(nh) as f32).min(1.0) };
         let (w, h) = (((nw as f32 * s) as u32).max(2), ((nh as f32 * s) as u32).max(2));
         if self.vsurf.as_ref().is_none_or(|x| (x.w, x.h) != (w, h)) {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-                ..Default::default()
-            };
-            let mut t = None;
-            let made = unsafe { self.gfx.dev.CreateTexture2D(&desc, None, Some(&mut t)) };
-            let surf = made.ok().and(t).and_then(|tex| {
-                bitmap_from(&self.gfx.d2d, &tex, true).ok().map(|bmp| VideoSurface { tex, bmp, w, h })
-            });
+            let Some(gpu) = &self.gfx.video else { return };
+            let surf = gpu.surface(&self.gfx.dev, w, h).and_then(|s| Ok(VideoSurface { bmp: bitmap_from(&self.gfx.d2d, &s.tex, true)?, s, w, h }));
+            if let Err(e) = &surf {
+                log(|| format!("Videotextur: {e}"));
+            }
+            let surf = surf.ok();
             let Some(surf) = surf else { return };
             // Erst uebernehmen, wenn wirklich ein Bild darin liegt, sonst blitzt es schwarz.
-            let r = v.transfer(&surf.tex, w, h);
+            let r = surf.s.update(v);
             log(|| format!("erstes Videobild {w}x{h}: {r:?}"));
             if r.is_ok() {
                 self.vsurf = Some(surf);
                 self.dirty = true;
             }
         } else if let Some(x) = &self.vsurf {
-            if v.transfer(&x.tex, w, h).is_ok() {
+            if x.s.update(v).is_ok() {
                 self.dirty = true;
             }
         }
@@ -848,7 +865,9 @@ impl App {
         let bright = self.shown.as_ref().filter(|_| self.vsurf.is_none()).and_then(|s| s.pic.hdr.as_ref()).map(|h| h.0.clone());
         let bright = bright.filter(|_| self.hdr_ready());
         let mut in_hdr = false;
+        let mut glow = None;
         let d = self.gfx.d2d.clone();
+        let lock = self.vsurf.as_ref().and_then(|v| v.s.lock());
         unsafe {
             d.BeginDraw();
             d.SetTransform(&Matrix3x2::identity());
@@ -926,7 +945,8 @@ impl App {
                     self.appear = None;
                 }
                 let o = 1.0 - (1.0 - k).powi(3);
-                in_hdr = bright.is_some_and(|t| self.show_hdr(&t, hdr::Look { at, opacity: o * self.opacity, mode }));
+                glow = bright.map(|t| (t, hdr::Look { at, opacity: o * self.opacity, mode }));
+                in_hdr = glow.is_some();
                 if in_hdr {
                     // Loch in der Oberflaeche, dahinter liegt das Bild.
                     let b = &self.gfx.brush;
@@ -980,6 +1000,15 @@ impl App {
                 d.PopLayer();
             }
             d.EndDraw(None, None)?;
+            drop(lock);
+            // Erst nach dem Zeichnen der Oberflaeche, damit sich beide nicht verschraenken.
+            if let Some((t, look)) = glow {
+                if !self.show_hdr(&t, look) {
+                    // Noch einmal ohne HDR, statt ein Loch zu zeigen.
+                    self.dirty = true;
+                    return Ok(());
+                }
+            }
             self.gfx.swap.Present(1, DXGI_PRESENT(0)).ok()?;
         }
         if !in_hdr {
@@ -1946,6 +1975,49 @@ impl App {
         self.save();
     }
 
+    /// Ist die Grafikverbindung verloren, bleibt alles Gezeichnete weg und nichts davon laesst sich retten.
+    fn check_gpu(&mut self) {
+        if let Err(e) = unsafe { self.gfx.dev.GetDeviceRemovedReason() } {
+            self.restart(&e);
+        }
+        let Some(e) = self.gfx.video.as_ref().and_then(|v| v.lost()) else { return };
+        log(|| format!("Grafikverbindung fuer Videos verloren: {e} ({:?})", e.code()));
+        self.video_lost += 1;
+        let playing = self.video.is_some();
+        self.video = None;
+        self.vsurf = None;
+        self.gfx.video = None;
+        if playing && self.video_lost <= 3 {
+            self.enter();
+        } else if playing {
+            self.video_failed();
+        }
+    }
+
+    /// Faengt mit derselben Datei neu an. Nach mehreren Versuchen kurz hintereinander nicht mehr.
+    fn restart(&mut self, e: &Error) -> ! {
+        let text = format!("Grafikverbindung verloren: {e} ({:?})", e.code());
+        log(|| text.clone());
+        crash::write(&text);
+        self.save();
+        let long = START.get().is_some_and(|s| s.elapsed() > Duration::from_secs(30));
+        let n = if long { 0 } else { std::env::var(AGAIN).ok().and_then(|v| v.parse().ok()).unwrap_or(0) };
+        unsafe {
+            if n < 3 {
+                let exe = std::env::current_exe().unwrap_or_default();
+                if let Err(e) = std::process::Command::new(exe).arg(&self.path).env(AGAIN, (n + 1).to_string()).spawn() {
+                    log(|| format!("Neustart: {e}"));
+                }
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                let t = HSTRING::from(format!("{}\n{}", tr("Die Verbindung zur Grafikkarte ist abgebrochen."), e.message()));
+                MessageBoxW(None, &t, w!("Flick"), MB_ICONERROR | MB_SETFOREGROUND);
+            }
+            clip::finish();
+            ExitProcess(1);
+        }
+    }
+
     fn save(&self) {
         use shell::set_setting as set;
         set(w!("Volume"), self.volume);
@@ -2838,6 +2910,7 @@ fn run() -> Result<()> {
             failed: false,
             video: None,
             vsurf: None,
+            video_lost: 0,
             gen: 0,
             open_video_at: None,
             last_nav: None,
@@ -2930,6 +3003,8 @@ fn run() -> Result<()> {
                 continue;
             }
             let a = &mut *app;
+            crash::alive();
+            a.check_gpu();
             let mut wait = a.pump();
             let have = a.shown.is_some() || a.vsurf.is_some() || a.failed;
             let late = START.get().is_some_and(|s| s.elapsed() > if a.kind == Kind::Video { WAIT_VIDEO } else { WAIT_IMAGE });
@@ -2944,7 +3019,13 @@ fn run() -> Result<()> {
                     if !visible && animations() {
                         a.set_opacity(0.0);
                     }
-                    a.render()?;
+                    if let Err(e) = a.render() {
+                        log(|| format!("Zeichnen: {e}"));
+                        if !a.first_present {
+                            return Err(e);
+                        }
+                        a.restart(&e);
+                    }
                     // Einblendende Vorschaubilder verlangen sofort das naechste Bild.
                     if a.dirty {
                         wait = Some(Duration::ZERO);

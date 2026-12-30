@@ -17,7 +17,7 @@ static LAST: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 /// Merkt sich die letzten Meldungen, sie zeigen den Weg zum Absturz.
 pub fn note(line: &str) {
     if let Ok(mut l) = LAST.lock() {
-        if l.len() >= 40 {
+        if l.len() >= 150 {
             l.pop_front();
         }
         l.push_back(line.to_string());
@@ -129,14 +129,26 @@ unsafe fn stack(id: u32, out: &mut [usize]) -> usize {
     n
 }
 
-fn file() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Flick").join("crash.txt"))
+fn file(name: &str) -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(base).join("Flick").join(name))
 }
 
 pub fn remove() {
-    if let Some(f) = file() {
+    for f in ["crash.txt", "log.txt"].into_iter().filter_map(file) {
         let _ = std::fs::remove_file(f);
     }
+}
+
+/// Protokoll der letzten Starts, faengt ab 1 MB von vorn an.
+pub fn log_file() -> Option<std::fs::File> {
+    use std::io::Write;
+    let path = file("log.txt")?;
+    let _ = path.parent().map(std::fs::create_dir_all);
+    let big = std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20);
+    let mut f = std::fs::OpenOptions::new().create(true).append(!big).write(true).truncate(big).open(path).ok()?;
+    let _ = write!(f, "\r\n--- Flick {} ---\r\n", env!("CARGO_PKG_VERSION"));
+    Some(f)
 }
 
 /// "flick.exe+0x1234"
@@ -158,7 +170,7 @@ pub fn write(what: &str) {
     if DONE.swap(true, Ordering::SeqCst) {
         return;
     }
-    let Some(file) = file() else { return };
+    let Some(file) = file("crash.txt") else { return };
     let _ = file.parent().map(std::fs::create_dir_all);
     let mut s = format!("Flick {}\r\n{what}\r\n", env!("CARGO_PKG_VERSION"));
     // Der abgestuerzte Thread kann die Sperre selbst halten.

@@ -4,8 +4,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -76,7 +78,7 @@ impl Video {
         }
     }
 
-    pub fn transfer(&self, tex: &ID3D11Texture2D, w: u32, h: u32) -> Result<()> {
+    fn transfer(&self, tex: &ID3D11Texture2D, w: u32, h: u32) -> Result<()> {
         let r = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
         let black = MFARGB { rgbAlpha: 255, ..Default::default() };
         unsafe { self.engine.TransferVideoFrame(tex, None, &r, Some(&black)) }
@@ -125,5 +127,154 @@ impl Drop for Video {
             crate::log(|| format!("Video beendet in {:?}", t.elapsed()));
             CLOSING.fetch_sub(1, Ordering::SeqCst);
         });
+    }
+}
+
+/// Grafikverbindung nur fuer Videos.
+///
+/// Media Foundation arbeitet mit eigenen Threads, auch noch beim Beenden eines Videos. Auf demselben Geraet kaeme es
+/// dabei Direct2D in die Quere, das von diesen Threads nichts weiss. Getrennt teilen sich beide nur eine Textur.
+pub struct Gpu {
+    dev: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    own: bool,
+    pub mgr: IMFDXGIDeviceManager,
+}
+// Beide Geraete sind gegen gleichzeitige Zugriffe geschuetzt, der Manager ist dafuer gemacht.
+unsafe impl Send for Gpu {}
+
+impl Gpu {
+    pub fn new(main: &ID3D11Device) -> Result<Gpu> {
+        let t = std::time::Instant::now();
+        let (dev, ctx, own) = match separate(main) {
+            Ok((dev, ctx)) => (dev, ctx, true),
+            Err(e) => {
+                crate::log(|| format!("Video ohne eigenes Geraet: {e}"));
+                (main.clone(), unsafe { main.GetImmediateContext()? }, false)
+            }
+        };
+        ensure_mf();
+        let (mut token, mut mgr) = (0, None);
+        unsafe { MFCreateDXGIDeviceManager(&mut token, &mut mgr)? };
+        let mgr: IMFDXGIDeviceManager = mgr.ok_or(Error::from(E_FAIL))?;
+        unsafe { mgr.ResetDevice(&dev, token)? };
+        crate::log(|| format!("Video-Geraet bereit in {:?}, eigenes: {own}", t.elapsed()));
+        Ok(Gpu { dev, ctx, own, mgr })
+    }
+
+    /// Grund, falls das eigene Geraet nicht mehr zu gebrauchen ist.
+    pub fn lost(&self) -> Option<Error> {
+        unsafe { self.dev.GetDeviceRemovedReason() }.err().filter(|_| self.own)
+    }
+
+    pub fn surface(&self, main: &ID3D11Device, w: u32, h: u32) -> Result<Surface> {
+        if self.own {
+            return Surface::shared(&self.dev, &self.ctx, main, w, h);
+        }
+        let tex = texture(main, w, h, 0)?;
+        Ok(Surface { video: tex.clone(), tex, locks: None, ctx: self.ctx.clone(), w, h })
+    }
+}
+
+fn separate(main: &ID3D11Device) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    unsafe {
+        let gpu = main.cast::<IDXGIDevice>()?.GetAdapter()?;
+        let (mut dev, mut ctx) = (None, None);
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        D3D11CreateDevice(
+            &gpu, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx),
+        )?;
+        let (dev, ctx) = (dev.ok_or(Error::from(E_FAIL))?, ctx.ok_or(Error::from(E_FAIL))?);
+        let _ = ctx.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+        // Nur benutzen, wenn das Teilen hier wirklich klappt.
+        let s = Surface::shared(&dev, &ctx, main, 16, 16)?;
+        for l in s.locks.iter().flat_map(|l| [&l.0, &l.1]) {
+            drop(Lock::get(l).ok_or(Error::from(E_FAIL))?);
+        }
+        Ok((dev, ctx))
+    }
+}
+
+fn texture(dev: &ID3D11Device, w: u32, h: u32, misc: u32) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+        MiscFlags: misc,
+        ..Default::default()
+    };
+    let mut t = None;
+    unsafe { dev.CreateTexture2D(&desc, None, Some(&mut t))? };
+    t.ok_or(Error::from(E_FAIL))
+}
+
+/// Textur, in die das Video schreibt und aus der die Oberflaeche liest.
+pub struct Surface {
+    video: ID3D11Texture2D,
+    /// Dieselbe Textur aus Sicht der Oberflaeche.
+    pub tex: ID3D11Texture2D,
+    /// Zugriff fuer Video und Oberflaeche, immer nur einer zugleich.
+    locks: Option<(IDXGIKeyedMutex, IDXGIKeyedMutex)>,
+    ctx: ID3D11DeviceContext,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Surface {
+    fn shared(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, main: &ID3D11Device, w: u32, h: u32) -> Result<Surface> {
+        let video = texture(dev, w, h, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32)?;
+        unsafe {
+            let handle = video.cast::<IDXGIResource>()?.GetSharedHandle()?;
+            let mut t: Option<ID3D11Texture2D> = None;
+            main.OpenSharedResource(handle, &mut t)?;
+            let tex = t.ok_or(Error::from(E_FAIL))?;
+            let locks = Some((video.cast()?, tex.cast()?));
+            Ok(Surface { video, tex, locks, ctx: ctx.clone(), w, h })
+        }
+    }
+
+    /// Holt das aktuelle Videobild.
+    pub fn update(&self, v: &Video) -> Result<()> {
+        let lock = match &self.locks {
+            Some(l) => Some(Lock::get(&l.0).ok_or(Error::from(E_FAIL))?),
+            None => None,
+        };
+        let r = v.transfer(&self.video, self.w, self.h);
+        if lock.is_some() {
+            drop(lock);
+            unsafe { self.ctx.Flush() };
+        }
+        r
+    }
+
+    /// Waehrend des Zeichnens halten, bis Direct2D alles abgeschickt hat.
+    pub fn lock(&self) -> Option<Lock> {
+        Lock::get(&self.locks.as_ref()?.1)
+    }
+}
+
+pub struct Lock(IDXGIKeyedMutex);
+
+impl Lock {
+    fn get(m: &IDXGIKeyedMutex) -> Option<Lock> {
+        // Direkter Aufruf, weil ein Zeitablauf sonst wie ein Erfolg aussieht.
+        let r = unsafe { (Interface::vtable(m).AcquireSync)(Interface::as_raw(m), 0, 100) };
+        if r != S_OK {
+            crate::log(|| format!("Videotextur gesperrt: {r:?}"));
+        }
+        (r == S_OK).then(|| Lock(m.clone()))
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.ReleaseSync(0);
+        }
     }
 }
