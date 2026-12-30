@@ -75,3 +75,7 @@ Flick uses the decoders built into Windows. JPEG, PNG, GIF (animated), BMP, TIFF
     cargo build --release --target x86_64-pc-windows-gnu
 
 On Windows, `cargo build --release` is enough. The release zip is `flick.exe` plus this readme and the two files in `scripts`. `tools/backdrop-test` is a separate helper that measures the window backgrounds on a real Windows machine. To measure timings, set the environment variable `FLICK_LOG` to a file path.
+
+## License
+
+[MIT](LICENSE). Third-party notices are in [THIRD-PARTY.txt](THIRD-PARTY.txt).

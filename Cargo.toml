@@ -2,6 +2,7 @@
 name = "flick"
 version = "0.8.1"
 edition = "2021"
+license = "MIT"
 description = "Schneller, minimaler Foto- und Video-Viewer fuer Windows"
 
 [dependencies]
