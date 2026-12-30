@@ -4,6 +4,8 @@ mod backdrop;
 mod cache;
 mod dates;
 mod decode;
+mod keys;
+mod panel;
 mod shell;
 mod strip;
 mod thumbs;
@@ -12,6 +14,7 @@ mod video;
 use backdrop::{Backdrop, BACKDROPS};
 use cache::{Cache, Slot};
 use decode::{swapped, Picture};
+use keys::Action;
 use shell::{Item, Kind, SortKey, SORTS};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -140,7 +143,8 @@ struct App {
     mouse: (i32, i32),
     mouse_at: Instant,
     cursor_hidden: bool,
-    middle: bool,
+    /// Gedrueckte Maustaste, wirkt erst beim Loslassen.
+    pressed: keys::Input,
     bar: bool,
     toast: Option<(String, Instant)>,
     volume: u32,
@@ -174,6 +178,8 @@ struct App {
     buttons_at: Instant,
     /// Beim Minimieren angehalten, laeuft beim Wiederherstellen weiter.
     parked: bool,
+    keys: keys::Bindings,
+    panel: Option<panel::Panel>,
 }
 
 fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
@@ -693,6 +699,7 @@ impl App {
             if self.strip.free() {
                 self.label(&d, &self.scrub_text(), self.size.1 - self.strip_h() - 24.0 * self.dpi)?;
             }
+            self.draw_panel(&d)?;
             if self.buttons > 0.0 {
                 self.draw_buttons(&d);
             }
@@ -1273,7 +1280,7 @@ impl App {
         }
     }
 
-    fn wheel(&mut self, delta: i32, keys: u32, x: i32, y: i32) {
+    fn wheel(&mut self, delta: i32, x: i32, y: i32) {
         // Kleine Schritte (Touchpad, hochaufloesende Raeder) sammeln, bis eine Raste voll ist.
         if self.wheel.signum() != delta.signum() {
             self.wheel = 0;
@@ -1284,33 +1291,91 @@ impl App {
             return;
         }
         self.wheel -= n * 120;
-        if keys & 0x0008 != 0 {
-            self.zoom_at(1.25f32.powi(n), x as f32, y as f32);
-        } else if keys & 0x0004 != 0 || self.over_volume(x, y) {
-            self.change_volume(n * 5);
-        } else {
-            self.navigate(-n);
+        let input = keys::mods() | keys::WHEEL;
+        if self.panel.is_some() {
+            return self.panel_input(input);
+        }
+        let action = if self.over_volume(x, y) { Some(Action::WheelVolume) } else { self.keys.find(input) };
+        match action {
+            Some(Action::WheelBrowse) => self.navigate(-n),
+            Some(Action::WheelVolume) => self.change_volume(n * 5),
+            Some(Action::WheelZoom) => self.zoom_at(1.25f32.powi(n), x as f32, y as f32),
+            _ => {}
         }
     }
 
-    fn key(&mut self, vk: u16) {
-        match VIRTUAL_KEY(vk) {
-            VK_ESCAPE if self.auto.is_some() => {
-                self.stop_strip();
+    /// Liefert false, wenn die Taste nicht belegt ist und Windows sie bekommen soll.
+    fn key(&mut self, vk: u16, held: bool) -> bool {
+        if keys::is_modifier(vk) {
+            return false;
+        }
+        let input = keys::mods() | vk as keys::Input;
+        if self.panel.is_some() {
+            if !held {
+                self.panel_input(input);
             }
-            VK_ESCAPE if self.full => post(self.hwnd, WM_FULLSCREEN),
-            VK_ESCAPE => close(self.hwnd),
-            VK_F11 | VK_RETURN => post(self.hwnd, WM_FULLSCREEN),
-            VK_RIGHT | VK_NEXT => self.navigate(1),
-            VK_LEFT | VK_PRIOR => self.navigate(-1),
-            VK_HOME => self.navigate(-1_000_000_000),
-            VK_END => self.navigate(1_000_000_000),
-            VK_UP => self.change_volume(5),
-            VK_DOWN => self.change_volume(-5),
-            VK_SPACE => self.toggle_pause(),
-            VK_M => self.command(CMD_MUTE),
-            VK_R => self.command(CMD_REPEAT),
-            _ => {}
+            return true;
+        }
+        // Esc beendet immer zuerst das, was gerade laeuft.
+        if vk == VK_ESCAPE.0 && self.auto.is_some() {
+            self.stop_strip();
+            return true;
+        }
+        if vk == VK_ESCAPE.0 && self.full {
+            post(self.hwnd, WM_FULLSCREEN);
+            return true;
+        }
+        let Some(a) = self.keys.find(input) else { return false };
+        // Gedrueckt halten wiederholt nur, wo das sinnvoll ist.
+        let repeats = matches!(
+            a,
+            Action::Next | Action::Prev | Action::Louder | Action::Quieter | Action::ZoomIn | Action::ZoomOut
+        );
+        if !held || repeats {
+            self.act(a);
+        }
+        true
+    }
+
+    fn act(&mut self, a: Action) {
+        match a {
+            Action::Next => self.navigate(1),
+            Action::Prev => self.navigate(-1),
+            Action::First => self.navigate(-1_000_000_000),
+            Action::Last => self.navigate(1_000_000_000),
+            Action::Louder => self.change_volume(5),
+            Action::Quieter => self.change_volume(-5),
+            Action::Mute => self.command(CMD_MUTE),
+            Action::Pause => self.toggle_pause(),
+            Action::Repeat => self.command(CMD_REPEAT),
+            Action::ZoomIn => self.zoom_at(1.25, self.size.0 / 2.0, self.view_h() / 2.0),
+            Action::ZoomOut => self.zoom_at(0.8, self.size.0 / 2.0, self.view_h() / 2.0),
+            Action::Fullscreen => post(self.hwnd, WM_FULLSCREEN),
+            Action::Close => close(self.hwnd),
+            Action::WheelBrowse | Action::WheelVolume | Action::WheelZoom => {}
+        }
+    }
+
+    fn mouse_button(&mut self, code: keys::Input, x: i32, y: i32) {
+        self.pressed = 0;
+        // In der Galerie startet nur der einfache Mittelklick das schnelle Scrollen.
+        let plain = keys::mods() == 0 || self.auto.is_some();
+        if self.panel.is_none() && code == keys::MIDDLE && plain && self.middle_down(x, y) {
+            return;
+        }
+        self.pressed = keys::mods() | code;
+    }
+
+    fn mouse_button_up(&mut self, code: keys::Input) {
+        let input = std::mem::take(&mut self.pressed);
+        if input & 0xffff != code {
+            if code == keys::MIDDLE {
+                self.middle_up();
+            }
+        } else if self.panel.is_some() {
+            self.panel_input(input);
+        } else if let Some(a) = self.keys.find(input) {
+            self.act(a);
         }
     }
 
@@ -1334,6 +1399,10 @@ impl App {
                 self.desc = cmd == CMD_DESC;
                 self.reload_list();
             }
+            CMD_KEYS => {
+                self.open_panel();
+                return;
+            }
             CMD_REVEAL => shell::reveal(&self.path),
             CMD_FULL => post(self.hwnd, WM_FULLSCREEN),
             CMD_CLOSE => close(self.hwnd),
@@ -1351,7 +1420,10 @@ impl App {
             }
             _ => return,
         }
-        self.strip.poke();
+        // Die Galerie nur zeigen, wenn die Aenderung dort etwas bewirkt.
+        if matches!(cmd, CMD_DESC | CMD_ASC) || (CMD_SORT..CMD_BACK).contains(&cmd) || cmd >= CMD_STRIP {
+            self.strip.poke();
+        }
         self.dirty = true;
         self.save();
     }
@@ -1389,7 +1461,7 @@ impl App {
         }
         let before = self.button_at(self.mouse.0, self.mouse.1);
         self.mouse = (x, y);
-        self.dirty |= before != self.button_at(x, y);
+        self.dirty |= before != self.button_at(x, y) || self.panel.is_some();
         self.mouse_at = Instant::now();
         if self.cursor_hidden {
             self.cursor_hidden = false;
@@ -1444,6 +1516,8 @@ impl App {
         unsafe { SetCapture(self.hwnd) };
         if let Some(i) = self.button_at(x, y) {
             self.drag = Drag::Button(i);
+        } else if self.panel.is_some() {
+            self.panel_click(x, y);
         } else if self.volume_down(x, y) {
             // schon erledigt
         } else if self.kind == Kind::Video && self.bar && (y as f32 - self.bar_rect().2).abs() < 11.0 * self.dpi {
@@ -1556,7 +1630,7 @@ impl App {
         // Ruht die Maus auf Zeitleiste oder Regler, bleiben beide stehen.
         let on_controls = self.bar && self.mouse.1 as f32 > self.size.1 - 28.0 * self.dpi;
         let on_button = self.button_at(self.mouse.0, self.mouse.1).is_some();
-        if !self.cursor_hidden && self.drag == Drag::None && self.auto.is_none() && !on_controls && !on_button {
+        if !self.cursor_hidden && self.drag == Drag::None && self.auto.is_none() && !on_controls && !on_button && self.panel.is_none() {
             let left = CURSOR_HIDE.saturating_sub(self.mouse_at.elapsed());
             if left.is_zero() {
                 self.cursor_hidden = true;
@@ -1587,6 +1661,7 @@ const CMD_ASC: usize = 4;
 const CMD_REVEAL: usize = 5;
 const CMD_FULL: usize = 6;
 const CMD_CLOSE: usize = 7;
+const CMD_KEYS: usize = 8;
 const CMD_SORT: usize = 100;
 const CMD_BACK: usize = 200;
 const CMD_STRIP: usize = 300;
@@ -1657,12 +1732,14 @@ unsafe fn show_menu(hwnd: HWND, p: *mut App) -> Result<()> {
         sub(menu, gal, "Galerie")?;
         sub(menu, back, "Hintergrund")?;
         line(menu)?;
-        add(menu, CMD_REPEAT, "Wiederholung\tR", a.repeat)?;
-        add(menu, CMD_MUTE, "Ton aus\tM", a.muted)?;
-        add(menu, CMD_FULL, "Vollbild\tF11", a.full)?;
+        let key = |t: &str, x: Action| format!("{t}\t{}", a.keys.hint(x));
+        add(menu, CMD_REPEAT, &key("Wiederholung", Action::Repeat), a.repeat)?;
+        add(menu, CMD_MUTE, &key("Ton aus", Action::Mute), a.muted)?;
+        add(menu, CMD_FULL, &key("Vollbild", Action::Fullscreen), a.full)?;
         line(menu)?;
+        add(menu, CMD_KEYS, "Tastenbelegung …", false)?;
         add(menu, CMD_REVEAL, "Im Explorer anzeigen", false)?;
-        add(menu, CMD_CLOSE, "Schließen\tMittelklick", false)?;
+        add(menu, CMD_CLOSE, &key("Schließen", Action::Close), false)?;
     }
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -1795,20 +1872,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             let (x, y) = xy(l);
             let mut pt = POINT { x, y };
             let _ = ScreenToClient(hwnd, &mut pt);
-            app.wheel((w.0 >> 16) as i16 as i32, w.0 as u32 & 0xffff, pt.x, pt.y);
+            app.wheel((w.0 >> 16) as i16 as i32, pt.x, pt.y);
         }
         // Erst beim Loslassen schliessen, sonst landet der Klick im Fenster darunter.
         WM_MBUTTONDOWN => {
-            app.middle = !app.middle_down(xy(l).0, xy(l).1);
+            app.mouse_button(keys::MIDDLE, xy(l).0, xy(l).1);
             SetCapture(hwnd);
         }
         WM_MBUTTONUP => {
-            if app.middle {
-                close(hwnd);
+            let _ = ReleaseCapture();
+            app.mouse_button_up(keys::MIDDLE);
+        }
+        WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            let code = if w.0 >> 16 & 0xffff == 1 { keys::X1 } else { keys::X2 };
+            if msg == WM_XBUTTONDOWN {
+                app.mouse_button(code, xy(l).0, xy(l).1);
+                SetCapture(hwnd);
             } else {
                 let _ = ReleaseCapture();
-                app.middle_up();
+                app.mouse_button_up(code);
             }
+            return LRESULT(1);
         }
         WM_LBUTTONDOWN => app.left_down(xy(l).0, xy(l).1, false),
         WM_LBUTTONDBLCLK => app.left_down(xy(l).0, xy(l).1, true),
@@ -1818,8 +1902,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             app.stop_strip();
         }
         WM_RBUTTONUP => {
-            app.stop_strip();
-            post(hwnd, WM_MENU);
+            if app.panel.is_some() {
+                app.panel_clear(xy(l).0, xy(l).1);
+            } else {
+                app.stop_strip();
+                post(hwnd, WM_MENU);
+            }
         }
         WM_NCHITTEST => {
             let (x, y) = xy(l);
@@ -1845,7 +1933,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         }
         WM_THUMB => app.dirty |= app.strip.alpha > 0.0,
         WM_MOUSEMOVE => app.mouse_move(xy(l).0, xy(l).1),
-        WM_KEYDOWN => app.key(w.0 as u16),
+        WM_KEYDOWN => {
+            app.key(w.0 as u16, l.0 >> 30 & 1 != 0);
+        }
+        // Alt-Kombinationen. Alt+F4 gehoert immer Windows.
+        WM_SYSKEYDOWN => {
+            let vk = w.0 as u16;
+            if vk == VK_F4.0 || !app.key(vk, l.0 >> 30 & 1 != 0) {
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
+        }
+        // Alt allein soll kein (unsichtbares) Fenstermenue oeffnen.
+        WM_SYSCOMMAND if w.0 as u32 & 0xfff0 == SC_KEYMENU => {}
         WM_SETCURSOR if l.0 as u32 & 0xffff == HTCLIENT => {
             SetCursor(if app.cursor_hidden { None } else { LoadCursorW(None, IDC_ARROW).ok() });
             return LRESULT(1);
@@ -2030,7 +2129,7 @@ fn run() -> Result<()> {
             mouse: (pt.x - r.left, pt.y - r.top),
             mouse_at: now,
             cursor_hidden: true,
-            middle: false,
+            pressed: 0,
             bar: false,
             toast: None,
             volume: shell::get_setting(w!("Volume"), 100).min(100),
@@ -2059,6 +2158,8 @@ fn run() -> Result<()> {
             buttons: 0.0,
             buttons_at: now,
             parked: false,
+            keys: keys::Bindings::load(),
+            panel: None,
         }));
         let app: *mut App = app;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
