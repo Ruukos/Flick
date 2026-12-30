@@ -64,6 +64,10 @@ const QUIT: usize = 2;
 const SETTLE: Duration = Duration::from_millis(120);
 const FADE_IN: f32 = 0.15;
 const FADE_OUT: f32 = 0.11;
+/// So lange bleibt das Fenster beim Start hoechstens unsichtbar, damit es zusammen mit dem Inhalt einblendet.
+/// Die Videowiedergabe braucht laenger zum Anlaufen als ein Foto zum Dekodieren.
+const WAIT_IMAGE: Duration = Duration::from_millis(400);
+const WAIT_VIDEO: Duration = Duration::from_millis(900);
 const CURSOR_HIDE: Duration = Duration::from_millis(1200);
 
 static START: OnceLock<Instant> = OnceLock::new();
@@ -190,6 +194,9 @@ struct App {
     /// Laufende Blende: Beginn, schliessend? Bewegt sich erst, wenn das Fenster sichtbar ist.
     fade: Option<(Instant, bool)>,
     opacity: f32,
+    /// Das Fenster war ohne Inhalt zu sehen. Was dann kommt, blendet ab diesem Zeitpunkt ein.
+    blank: bool,
+    appear: Option<Instant>,
     keys: keys::Bindings,
     panel: Option<panel::Panel>,
 }
@@ -702,8 +709,19 @@ impl App {
                     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
                 };
                 let r = D2D_RECT_F { left: -bw / 2.0, top: -bh / 2.0, right: bw / 2.0, bottom: bh / 2.0 };
-                d.DrawBitmap(&bmp, Some(&r), 1.0, mode, None, None);
+                if std::mem::take(&mut self.blank) && animations() {
+                    self.appear = Some(Instant::now());
+                }
+                let k = self.appear.map_or(1.0, |t| (t.elapsed().as_secs_f32() / FADE_IN).min(1.0));
+                if k < 1.0 {
+                    self.dirty = true;
+                } else {
+                    self.appear = None;
+                }
+                d.DrawBitmap(&bmp, Some(&r), 1.0 - (1.0 - k).powi(3), mode, None, None);
                 d.SetTransform(&Matrix3x2::identity());
+            } else {
+                self.blank = true;
             }
             if self.failed {
                 let name = self.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -2254,6 +2272,8 @@ fn run() -> Result<()> {
             parked: false,
             fade: None,
             opacity: 1.0,
+            blank: false,
+            appear: None,
             keys: keys::Bindings::load(),
             panel: None,
         }));
@@ -2282,7 +2302,7 @@ fn run() -> Result<()> {
             let a = &mut *app;
             let mut wait = a.pump();
             let have = a.shown.is_some() || a.vsurf.is_some() || a.failed;
-            let late = START.get().is_some_and(|s| s.elapsed() > Duration::from_millis(400));
+            let late = START.get().is_some_and(|s| s.elapsed() > if a.kind == Kind::Video { WAIT_VIDEO } else { WAIT_IMAGE });
             if !visible && !have && !late {
                 wait = Some(Duration::from_millis(5));
             } else {
