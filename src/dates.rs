@@ -112,11 +112,15 @@ pub fn ticks(f: FILETIME) -> u64 {
     (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64
 }
 
-/// "17. März 2024" in Ortszeit.
+/// "17. März 2024" oder "17 March 2024" in Ortszeit.
 pub fn text(t: u64) -> String {
     const M: [&str; 12] = [
         "Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November",
         "Dezember",
+    ];
+    const E: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
+        "December",
     ];
     let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
     let (mut utc, mut l) = (SYSTEMTIME::default(), SYSTEMTIME::default());
@@ -125,7 +129,9 @@ pub fn text(t: u64) -> String {
             return String::new();
         }
     }
-    format!("{}. {} {}", l.wDay, M.get(l.wMonth as usize - 1).unwrap_or(&""), l.wYear)
+    let de = crate::lang::german();
+    let m = (if de { M } else { E })[(l.wMonth as usize).clamp(1, 12) - 1];
+    format!("{}{} {m} {}", l.wDay, if de { "." } else { "" }, l.wYear)
 }
 
 /// Erstellungszeit aus moov/mvhd.

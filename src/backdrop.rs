@@ -51,8 +51,13 @@ pub fn round_corners(hwnd: HWND, on: bool) {
 /// Das offizielle DWMWA_SYSTEMBACKDROP_TYPE bleibt hinter DirectComposition-Inhalten unsichtbar
 /// (auf Windows 11 ausprobiert). SetWindowCompositionAttribute funktioniert dort.
 pub fn apply(hwnd: HWND, b: Backdrop) {
-    let ok = unsafe { accent(hwnd, b == Backdrop::Acrylic) };
+    let ok = blur(hwnd, b == Backdrop::Acrylic);
     crate::log(|| format!("Hintergrund {b:?}, uebernommen: {ok}"));
+}
+
+/// Weichzeichner hinter dem Fenster an oder aus.
+pub fn blur(hwnd: HWND, on: bool) -> bool {
+    unsafe { accent(hwnd, on) }
 }
 
 unsafe fn accent(hwnd: HWND, on: bool) -> bool {

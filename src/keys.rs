@@ -1,4 +1,5 @@
 //! Frei belegbare Tasten, Maustasten und Mausrad-Kombinationen.
+use crate::lang::tr;
 use crate::shell::{get_setting, set_setting};
 use windows::core::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -55,8 +56,8 @@ pub const ACTIONS: [Def; 16] = [
     def(WheelBrowse, "Blättern", "WheelBrowse", WHEEL, 0),
     def(WheelVolume, "Lautstärke", "WheelVolume", SHIFT | WHEEL, 0),
     def(WheelZoom, "Zoom", "WheelZoom", CTRL | WHEEL, 0),
-    def(Next, "Nächste Datei", "Next", k(VK_RIGHT), k(VK_NEXT)),
-    def(Prev, "Vorherige Datei", "Prev", k(VK_LEFT), k(VK_PRIOR)),
+    def(Next, "Nächste Datei", "Next", k(VK_RIGHT), k(VK_D)),
+    def(Prev, "Vorherige Datei", "Prev", k(VK_LEFT), k(VK_A)),
     def(First, "Erste Datei", "First", k(VK_HOME), 0),
     def(Last, "Letzte Datei", "Last", k(VK_END), 0),
     def(Louder, "Lauter", "Louder", k(VK_UP), 0),
@@ -91,10 +92,32 @@ impl Bindings {
                 b.0[i][s] = get_setting(PCWSTR(name(d, s).as_ptr()), d.default[s]);
             }
         }
+        if get_setting(VERSION, 1) < 2 {
+            b.upgrade();
+        }
         b
     }
 
+    /// Bis 0.6 waren Bild auf/ab Standard. Selbst gewaehlte Tasten bleiben, wie sie sind.
+    fn upgrade(&mut self) {
+        for (a, old) in [(Next, k(VK_NEXT)), (Prev, k(VK_PRIOR))] {
+            let i = ACTIONS.iter().position(|d| d.action == a).unwrap_or(0);
+            let new = ACTIONS[i].default[1];
+            if self.0[i][1] == old {
+                self.0[i][1] = 0;
+            }
+            let others = self.0.iter().flatten().filter(|&&x| x == new).count();
+            if self.0[i][1] == 0 && others == 0 {
+                self.0[i][1] = new;
+            } else if self.0[i][1] == new && others > 1 {
+                // Schon anders vergeben: die eigene Belegung geht vor.
+                self.0[i][1] = 0;
+            }
+        }
+    }
+
     pub fn save(&self) {
+        set_setting(VERSION, 2);
         for (i, d) in ACTIONS.iter().enumerate() {
             for s in 0..2 {
                 set_setting(PCWSTR(name(d, s).as_ptr()), self.0[i][s]);
@@ -129,6 +152,8 @@ impl Bindings {
     }
 }
 
+const VERSION: PCWSTR = w!("KeyVersion");
+
 fn name(d: &Def, slot: usize) -> HSTRING {
     HSTRING::from(format!("Key.{}.{}", d.id, slot + 1))
 }
@@ -149,33 +174,33 @@ pub fn text(i: Input) -> String {
         return String::new();
     }
     let mut s = String::new();
-    for (m, n) in [(CTRL, "Strg + "), (SHIFT, "Umschalt + "), (ALT, "Alt + ")] {
+    for (m, n) in [(CTRL, tr("Strg + ")), (SHIFT, tr("Umschalt + ")), (ALT, tr("Alt + "))] {
         if i & m != 0 {
             s += n;
         }
     }
     let c = i & 0xffff;
     let known = match c {
-        WHEEL => "Mausrad",
-        MIDDLE => "Mittelklick",
-        X1 => "Maustaste 4",
-        X2 => "Maustaste 5",
+        WHEEL => tr("Mausrad"),
+        MIDDLE => tr("Mittelklick"),
+        X1 => tr("Maustaste 4"),
+        X2 => tr("Maustaste 5"),
         _ => match VIRTUAL_KEY(c as u16) {
-            VK_LEFT => "Pfeil links",
-            VK_RIGHT => "Pfeil rechts",
-            VK_UP => "Pfeil hoch",
-            VK_DOWN => "Pfeil runter",
-            VK_PRIOR => "Bild auf",
-            VK_NEXT => "Bild ab",
-            VK_HOME => "Pos1",
-            VK_END => "Ende",
-            VK_INSERT => "Einfg",
-            VK_DELETE => "Entf",
-            VK_BACK => "Rücktaste",
-            VK_TAB => "Tab",
-            VK_RETURN => "Eingabe",
-            VK_ESCAPE => "Esc",
-            VK_SPACE => "Leertaste",
+            VK_LEFT => tr("Pfeil links"),
+            VK_RIGHT => tr("Pfeil rechts"),
+            VK_UP => tr("Pfeil hoch"),
+            VK_DOWN => tr("Pfeil runter"),
+            VK_PRIOR => tr("Bild auf"),
+            VK_NEXT => tr("Bild ab"),
+            VK_HOME => tr("Pos1"),
+            VK_END => tr("Ende"),
+            VK_INSERT => tr("Einfg"),
+            VK_DELETE => tr("Entf"),
+            VK_BACK => tr("Rücktaste"),
+            VK_TAB => tr("Tab"),
+            VK_RETURN => tr("Eingabe"),
+            VK_ESCAPE => tr("Esc"),
+            VK_SPACE => tr("Leertaste"),
             VK_OEM_PLUS => "+",
             VK_OEM_MINUS => "-",
             VK_OEM_COMMA => ",",
@@ -200,7 +225,7 @@ pub fn text(i: Input) -> String {
             let l = ((sc & 0xff) << 16 | ((sc >> 8 != 0) as u32) << 24) as i32;
             match GetKeyNameTextW(l, &mut b) {
                 n if n > 0 => String::from_utf16_lossy(&b[..n as usize]),
-                _ => format!("Taste {c}"),
+                _ => format!("{} {c}", tr("Taste")),
             }
         },
     }
@@ -231,7 +256,7 @@ mod tests {
         let mut b = Bindings::default();
         assert_eq!(b.assign(10, 1, k(VK_M)), Some("Ton aus"));
         assert_eq!(b.find(k(VK_M)), Some(Pause));
-        assert_eq!(b.hint(Mute), "Umschalt + Mittelklick");
+        assert_eq!(b.hint(Mute), text(SHIFT | MIDDLE));
         // In derselben Zeile verschieben ist kein Konflikt.
         assert_eq!(b.assign(10, 0, k(VK_M)), None);
         assert_eq!(b.0[10], [k(VK_M), 0]);
@@ -240,7 +265,29 @@ mod tests {
     }
 
     #[test]
+    fn umstieg_von_0_6() {
+        let row = |a: Action| ACTIONS.iter().position(|d| d.action == a).unwrap();
+        let mut b = Bindings::default();
+        b.0[row(Next)][1] = k(VK_NEXT);
+        b.0[row(Prev)][1] = k(VK_PRIOR);
+        b.upgrade();
+        assert_eq!(b, Bindings::default());
+        // Eigene Tasten bleiben, eine schon vergebene D-Taste wird nicht weggenommen.
+        b.0[row(Next)][1] = k(VK_NEXT);
+        b.0[row(Prev)][1] = k(VK_N);
+        b.0[row(Mute)][0] = k(VK_D);
+        b.upgrade();
+        assert_eq!((b.0[row(Next)][1], b.0[row(Prev)][1]), (0, k(VK_N)));
+        assert_eq!(b.find(k(VK_D)), Some(Mute));
+    }
+
+    #[test]
     fn namen() {
+        if !crate::lang::german() {
+            assert_eq!(text(CTRL | SHIFT | k(VK_S)), "Ctrl + Shift + S");
+            assert_eq!(text(CTRL | WHEEL), "Ctrl + Mouse wheel");
+            return;
+        }
         assert_eq!(text(CTRL | SHIFT | k(VK_S)), "Strg + Umschalt + S");
         assert_eq!(text(CTRL | WHEEL), "Strg + Mausrad");
         assert_eq!(text(k(VK_F11)), "F11");

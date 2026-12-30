@@ -74,7 +74,7 @@ impl App {
             Hit::Reset => {
                 self.keys = Bindings::default();
                 self.keys.save();
-                p.note = "Alles auf Standard zurückgesetzt".into();
+                p.note = tr("Alles auf Standard zurückgesetzt").into();
             }
             Hit::Done => self.panel = None,
             // Ein Klick daneben bricht zuerst nur die Eingabe ab.
@@ -119,7 +119,7 @@ impl App {
         }
         p.wait = None;
         let old = self.keys.assign(r, s, input);
-        p.note = old.map(|o| format!("{} war bisher „{o}“", text(input))).unwrap_or_default();
+        p.note = old.map(|o| format!("{} {} „{}“", text(input), tr("war bisher"), tr(o))).unwrap_or_default();
         self.keys.save();
     }
 
@@ -149,12 +149,12 @@ impl App {
 
         fill(rect(0.0, 0.0, W, H), 12.0, rgba(0.10, 0.10, 0.11, 0.94));
         b.SetColor(&white);
-        self.panel_text(d, "Tastenbelegung", rect(24.0, 6.0, 300.0, HEAD - 8.0), 19.0 * k, false)?;
+        self.panel_text(d, tr("Tastenbelegung"), rect(24.0, 6.0, 300.0, HEAD - 8.0), 19.0 * k, false)?;
 
         for (i, a) in ACTIONS.iter().enumerate() {
             let y = HEAD + i as f32 * ROW;
             b.SetColor(&white);
-            let label = if is_wheel(a.action) { format!("{} (Mausrad)", a.label) } else { a.label.to_string() };
+            let label = if is_wheel(a.action) { format!("{} ({})", tr(a.label), tr("Mausrad")) } else { tr(a.label).to_string() };
             self.panel_text(d, &label, rect(24.0, y, 170.0, ROW), 14.0 * k, false)?;
             for s in 0..2 {
                 let r = rect(SLOT_X[s], y + 2.0, SLOT_W, ROW - 4.0);
@@ -168,8 +168,8 @@ impl App {
                 fill(r, 5.0, c);
                 let v = self.keys.0[i][s];
                 let t = match (wait, v) {
-                    (true, _) if is_wheel(a.action) => "Mausrad drehen …".to_string(),
-                    (true, _) => "Taste drücken …".to_string(),
+                    (true, _) if is_wheel(a.action) => tr("Mausrad drehen …").to_string(),
+                    (true, _) => tr("Taste drücken …").to_string(),
                     (_, 0) => "–".to_string(),
                     _ => text(v),
                 };
@@ -182,13 +182,13 @@ impl App {
         let hint = if !p.note.is_empty() {
             p.note.as_str()
         } else if p.wait.is_some() {
-            "Strg, Umschalt und Alt sind kombinierbar"
+            tr("Strg, Umschalt und Alt sind kombinierbar")
         } else {
-            "Klick: ändern   Rechtsklick: entfernen"
+            tr("Klick: ändern   Rechtsklick: entfernen")
         };
         b.SetColor(&grey);
         self.panel_text(d, hint, rect(24.0, y, W - 270.0, 30.0), 12.5 * k, false)?;
-        for (x, w, t, h) in [(W - 236.0, 112.0, "Zurücksetzen", Hit::Reset), (W - 116.0, 92.0, "Fertig", Hit::Done)] {
+        for (x, w, t, h) in [(W - 236.0, 112.0, tr("Zurücksetzen"), Hit::Reset), (W - 116.0, 92.0, tr("Fertig"), Hit::Done)] {
             let r = rect(x, y, w, 30.0);
             fill(r, 6.0, rgba(1.0, 1.0, 1.0, if hover == h { 0.28 } else { 0.14 }));
             b.SetColor(&white);

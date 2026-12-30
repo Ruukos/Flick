@@ -1,5 +1,6 @@
 //! Dateiliste, Explorer-Reihenfolge, Einstellungen und Registrierung fuer "Oeffnen mit".
 use crate::decode::wide;
+use crate::lang::tr;
 use std::path::{Path, PathBuf};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -163,7 +164,8 @@ pub fn pick_file() -> Option<PathBuf> {
         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
         let pat: Vec<String> = IMAGES.iter().chain(RAWS).chain(VIDEOS).map(|e| format!("*.{e}")).collect();
         let pat = HSTRING::from(pat.join(";"));
-        let spec = [Common::COMDLG_FILTERSPEC { pszName: w!("Fotos und Videos"), pszSpec: PCWSTR(pat.as_ptr()) }];
+        let name = HSTRING::from(tr("Fotos und Videos"));
+        let spec = [Common::COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(pat.as_ptr()) }];
         d.SetFileTypes(&spec).ok()?;
         d.Show(None).ok()?;
         let n = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
@@ -200,11 +202,11 @@ fn set_str(key: &str, name: &str, val: &str) -> bool {
 pub fn register() {
     let exe = std::env::current_exe().unwrap_or_default().display().to_string();
     let cmd = format!("\"{exe}\" \"%1\"");
-    let mut ok = set_str("Software\\Classes\\Flick.Media", "", "Foto/Video")
+    let mut ok = set_str("Software\\Classes\\Flick.Media", "", tr("Foto/Video"))
         & set_str("Software\\Classes\\Flick.Media\\shell\\open\\command", "", &cmd)
         & set_str("Software\\Classes\\Applications\\flick.exe\\shell\\open\\command", "", &cmd)
         & set_str("Software\\Flick\\Capabilities", "ApplicationName", "Flick")
-        & set_str("Software\\Flick\\Capabilities", "ApplicationDescription", "Schneller Foto- und Video-Viewer")
+        & set_str("Software\\Flick\\Capabilities", "ApplicationDescription", tr("Schneller Foto- und Video-Viewer"))
         & set_str("Software\\RegisteredApplications", "Flick", "Software\\Flick\\Capabilities");
     for e in IMAGES.iter().chain(RAWS).chain(VIDEOS) {
         ok &= set_str("Software\\Flick\\Capabilities\\FileAssociations", &format!(".{e}"), "Flick.Media");
@@ -215,7 +217,7 @@ pub fn register() {
         if ok {
             ShellExecuteW(None, w!("open"), w!("ms-settings:defaultapps?registeredAppUser=Flick"), None, None, SW_SHOWNORMAL);
         } else {
-            MessageBoxW(None, w!("Die Registrierung ist fehlgeschlagen."), w!("Flick"), MB_ICONERROR);
+            MessageBoxW(None, &HSTRING::from(tr("Die Registrierung ist fehlgeschlagen.")), w!("Flick"), MB_ICONERROR);
         }
     }
 }
@@ -244,7 +246,7 @@ pub fn unregister() {
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, k);
         }
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
-        MessageBoxW(None, w!("Flick wurde abgemeldet. Die Datei flick.exe kann jetzt gel\u{f6}scht werden."), w!("Flick"), MB_ICONINFORMATION);
+        MessageBoxW(None, &HSTRING::from(tr("Flick wurde abgemeldet. Die Datei flick.exe kann jetzt gelöscht werden.")), w!("Flick"), MB_ICONINFORMATION);
     }
 }
 

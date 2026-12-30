@@ -5,6 +5,7 @@ mod cache;
 mod dates;
 mod decode;
 mod keys;
+mod lang;
 mod panel;
 mod shell;
 mod strip;
@@ -15,6 +16,7 @@ use backdrop::{Backdrop, BACKDROPS};
 use cache::{Cache, Slot};
 use decode::{swapped, Picture};
 use keys::Action;
+use lang::tr;
 use shell::{Item, Kind, SortKey, SORTS};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -51,11 +53,17 @@ const WM_LIST: u32 = WM_APP + 3;
 pub const WM_THUMB: u32 = WM_APP + 4;
 const WM_FULLSCREEN: u32 = WM_APP + 5;
 const WM_MENU: u32 = WM_APP + 6;
+/// Ausblenden ist fertig, jetzt wirklich beenden.
+const WM_DONE: u32 = WM_APP + 7;
 /// Haelt Video und Animationen am Laufen, waehrend Windows das Fenster verschiebt oder ein Menue zeigt.
 const TICK: usize = 1;
+/// Beendet auch dann, wenn beim Ausblenden nicht mehr gezeichnet wird (z. B. minimiert).
+const QUIT: usize = 2;
 
 /// Bei schnellem Scrollen startet die Wiedergabe erst nach kurzer Ruhe, das Standbild ist sofort da.
 const SETTLE: Duration = Duration::from_millis(120);
+const FADE_IN: f32 = 0.15;
+const FADE_OUT: f32 = 0.11;
 const CURSOR_HIDE: Duration = Duration::from_millis(1200);
 
 static START: OnceLock<Instant> = OnceLock::new();
@@ -78,6 +86,8 @@ struct Gfx {
     target: Option<ID2D1Bitmap1>,
     #[allow(dead_code)] // haelt die Verbindung zum Fenster
     dcomp: Option<(IDCompositionDevice, IDCompositionTarget, IDCompositionVisual)>,
+    /// Deckkraft des ganzen Inhalts, rechnet Windows selbst.
+    fader: Option<IDCompositionEffectGroup>,
     /// Kann der Hintergrund durchscheinen?
     alpha: bool,
     ctx: ID3D11DeviceContext,
@@ -178,6 +188,9 @@ struct App {
     buttons_at: Instant,
     /// Beim Minimieren angehalten, laeuft beim Wiederherstellen weiter.
     parked: bool,
+    /// Laufende Blende: Beginn, schliessend? Bewegt sich erst, wenn das Fenster sichtbar ist.
+    fade: Option<(Instant, bool)>,
+    opacity: f32,
     keys: keys::Bindings,
     panel: Option<panel::Panel>,
 }
@@ -261,6 +274,11 @@ impl Gfx {
                 }
             };
             let alpha = dcomp.is_some();
+            let fader = dcomp.as_ref().and_then(|(dc, _, v)| {
+                let g = dc.CreateEffectGroup().ok()?;
+                v.SetEffect(&g).ok()?;
+                Some(g)
+            });
             let _ = dxgi.SetMaximumFrameLatency(1);
             let _ = fac.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
@@ -270,9 +288,18 @@ impl Gfx {
             let brush = d2d.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let text = text_format(&dwrite, dpi)?;
-            let mut g = Gfx { target: None, dcomp, alpha, ctx, d2d, swap, brush, text, dwrite, mgr: None, dev };
+            let mut g = Gfx { target: None, dcomp, fader, alpha, ctx, d2d, swap, brush, text, dwrite, mgr: None, dev };
             g.make_target()?;
             Ok(g)
+        }
+    }
+
+    fn set_opacity(&self, o: f32) {
+        if let (Some(g), Some((dc, ..))) = (&self.fader, &self.dcomp) {
+            unsafe {
+                let _ = g.SetOpacity2(o);
+                let _ = dc.Commit();
+            }
         }
     }
 
@@ -681,9 +708,9 @@ impl App {
             if self.failed {
                 let name = self.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let hint = if self.kind == Kind::Video {
-                    "Windows hat für dieses Video keinen passenden Decoder."
+                    tr("Windows hat für dieses Video keinen passenden Decoder.")
                 } else {
-                    "Windows kann dieses Bild nicht lesen."
+                    tr("Windows kann dieses Bild nicht lesen.")
                 };
                 self.label(&d, &format!("{name}\n{hint}"), self.size.1 / 2.0)?;
             } else if let Some((t, _)) = &self.toast {
@@ -706,6 +733,12 @@ impl App {
             if self.bar {
                 self.draw_volume(&d)?;
                 self.draw_bar(&d);
+            }
+            if self.opacity < 1.0 && self.gfx.fader.is_none() {
+                // Ohne DirectComposition nach Schwarz blenden.
+                self.gfx.brush.SetColor(&rgba(0.0, 0.0, 0.0, 1.0 - self.opacity));
+                let r = D2D_RECT_F { left: 0.0, top: 0.0, right: self.size.0, bottom: self.size.1 };
+                d.FillRectangle(&r, &self.gfx.brush);
             }
             d.EndDraw(None, None)?;
             self.gfx.swap.Present(1, DXGI_PRESENT(0)).ok()?;
@@ -1072,6 +1105,48 @@ impl App {
         }
     }
 
+    // ---------- Ein- und Ausblenden ----------
+
+    fn start_fade(&mut self, closing: bool) {
+        self.fade = Some((Instant::now(), closing));
+        self.set_opacity(if closing { self.opacity } else { 0.0 });
+    }
+
+    fn set_opacity(&mut self, o: f32) {
+        // Den Weichzeichner kann Windows nur schalten. Auf halber Strecke faellt der Wechsel nicht auf.
+        if self.backdrop == Backdrop::Acrylic && (self.opacity >= 0.5) != (o >= 0.5) {
+            backdrop::blur(self.hwnd, o >= 0.5);
+        }
+        self.opacity = o;
+        self.gfx.set_opacity(o);
+        self.dirty = true;
+    }
+
+    /// Liefert true, solange die Blende laeuft.
+    fn step_fade(&mut self) -> bool {
+        let Some((t, closing)) = self.fade else { return false };
+        let k = (t.elapsed().as_secs_f32() / if closing { FADE_OUT } else { FADE_IN }).min(1.0);
+        if closing {
+            self.set_opacity(1.0 - k * k);
+            if let Some(v) = &self.video {
+                unsafe {
+                    let _ = v.engine.SetVolume(self.gain() * (1.0 - k) as f64);
+                }
+            }
+            if k >= 1.0 {
+                post(self.hwnd, WM_DONE);
+            }
+            // Der Inhalt bleibt unsichtbar, bis WM_DONE das Programm beendet.
+            return k < 1.0;
+        }
+        self.set_opacity(1.0 - (1.0 - k).powi(3));
+        if k >= 1.0 {
+            self.fade = None;
+            log(|| "eingeblendet".into());
+        }
+        true
+    }
+
     // ---------- Fensterknoepfe ----------
 
     /// Ist die Maus in der Naehe der oberen rechten Ecke?
@@ -1198,7 +1273,7 @@ impl App {
         self.volume = (self.volume as i32 + step).clamp(0, 100) as u32;
         self.muted = false;
         self.apply_audio();
-        self.toast(format!("Lautstärke {} %", self.volume));
+        self.toast(format!("{} {} %", tr("Lautstärke"), self.volume));
     }
 
     /// Das Ohr hoert logarithmisch: quadratisch umgerechnet verteilt sich der Regler gleichmaessig.
@@ -1384,7 +1459,7 @@ impl App {
             CMD_MUTE => {
                 self.muted = !self.muted;
                 self.apply_audio();
-                self.toast(if self.muted { "Ton aus".into() } else { "Ton an".into() });
+                self.toast(if self.muted { tr("Ton aus").into() } else { tr("Ton an").into() });
             }
             CMD_REPEAT => {
                 self.repeat = !self.repeat;
@@ -1393,7 +1468,7 @@ impl App {
                         let _ = v.engine.SetLoop(self.repeat);
                     }
                 }
-                self.toast(if self.repeat { "Wiederholung an".into() } else { "Wiederholung aus".into() });
+                self.toast(if self.repeat { tr("Wiederholung an").into() } else { tr("Wiederholung aus").into() });
             }
             CMD_DESC | CMD_ASC => {
                 self.desc = cmd == CMD_DESC;
@@ -1597,6 +1672,9 @@ impl App {
         }
         self.update_video();
         self.update_anim();
+        if self.step_fade() {
+            need(Duration::ZERO);
+        }
         if self.step_buttons() {
             need(Duration::ZERO);
         }
@@ -1680,6 +1758,16 @@ fn post(hwnd: HWND, msg: u32) {
     }
 }
 
+/// Windows-Einstellung "Animationseffekte" (Barrierefreiheit) beachten.
+fn animations() -> bool {
+    let mut on = BOOL(1);
+    unsafe {
+        let p = Some(&mut on as *mut _ as *mut core::ffi::c_void);
+        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, p, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    on.as_bool()
+}
+
 fn close(hwnd: HWND) {
     post(hwnd, WM_CLOSE);
 }
@@ -1710,36 +1798,36 @@ unsafe fn show_menu(hwnd: HWND, p: *mut App) -> Result<()> {
     {
         let a = &*p;
         for (i, (k, t)) in SORTS.iter().enumerate() {
-            add(sort, CMD_SORT + i, t, *k == a.sort)?;
+            add(sort, CMD_SORT + i, tr(t), *k == a.sort)?;
         }
         line(sort)?;
         let (down, up) = match a.sort {
-            SortKey::Taken | SortKey::Modified => ("Neueste zuerst", "Älteste zuerst"),
-            SortKey::Size => ("Größte zuerst", "Kleinste zuerst"),
-            _ => ("Absteigend", "Aufsteigend"),
+            SortKey::Taken | SortKey::Modified => (tr("Neueste zuerst"), tr("Älteste zuerst")),
+            SortKey::Size => (tr("Größte zuerst"), tr("Kleinste zuerst")),
+            _ => (tr("Absteigend"), tr("Aufsteigend")),
         };
         if a.sort != SortKey::Explorer {
             add(sort, CMD_DESC, down, a.desc)?;
             add(sort, CMD_ASC, up, !a.desc)?;
         }
         for (i, (k, t)) in BACKDROPS.iter().enumerate() {
-            add(back, CMD_BACK + i, t, *k == a.backdrop)?;
+            add(back, CMD_BACK + i, tr(t), *k == a.backdrop)?;
         }
         for (i, (k, t)) in MODES.iter().enumerate() {
-            add(gal, CMD_STRIP + i, t, *k == a.strip.mode)?;
+            add(gal, CMD_STRIP + i, tr(t), *k == a.strip.mode)?;
         }
-        sub(menu, sort, "Sortieren nach")?;
-        sub(menu, gal, "Galerie")?;
-        sub(menu, back, "Hintergrund")?;
+        sub(menu, sort, tr("Sortieren nach"))?;
+        sub(menu, gal, tr("Galerie"))?;
+        sub(menu, back, tr("Hintergrund"))?;
         line(menu)?;
         let key = |t: &str, x: Action| format!("{t}\t{}", a.keys.hint(x));
-        add(menu, CMD_REPEAT, &key("Wiederholung", Action::Repeat), a.repeat)?;
-        add(menu, CMD_MUTE, &key("Ton aus", Action::Mute), a.muted)?;
-        add(menu, CMD_FULL, &key("Vollbild", Action::Fullscreen), a.full)?;
+        add(menu, CMD_REPEAT, &key(tr("Wiederholung"), Action::Repeat), a.repeat)?;
+        add(menu, CMD_MUTE, &key(tr("Ton aus"), Action::Mute), a.muted)?;
+        add(menu, CMD_FULL, &key(tr("Vollbild"), Action::Fullscreen), a.full)?;
         line(menu)?;
-        add(menu, CMD_KEYS, "Tastenbelegung …", false)?;
-        add(menu, CMD_REVEAL, "Im Explorer anzeigen", false)?;
-        add(menu, CMD_CLOSE, &key("Schließen", Action::Close), false)?;
+        add(menu, CMD_KEYS, tr("Tastenbelegung …"), false)?;
+        add(menu, CMD_REVEAL, tr("Im Explorer anzeigen"), false)?;
+        add(menu, CMD_CLOSE, &key(tr("Schließen"), Action::Close), false)?;
     }
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -1926,6 +2014,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             app.resized(l.0 as u32 & 0xffff, (l.0 >> 16) as u32 & 0xffff);
         }
         WM_TIMER if w.0 == TICK => app.frame(),
+        WM_TIMER if w.0 == QUIT => post(hwnd, WM_DONE),
         WM_MOUSELEAVE => {
             app.tracking = false;
             app.mouse = (-1, -1);
@@ -1962,8 +2051,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 app.set_list(*list);
             }
         }
-        WM_CLOSE => {
-            // Sofort verschwinden, danach aufraeumen.
+        WM_CLOSE if app.first_present && animations() && !IsIconic(hwnd).as_bool() => {
+            if !matches!(app.fade, Some((_, true))) {
+                log(|| "ausblenden".into());
+                app.save();
+                app.start_fade(true);
+                SetTimer(Some(hwnd), QUIT, 300, None);
+            }
+        }
+        WM_CLOSE | WM_DONE => {
+            log(|| "Ende".into());
             app.save();
             app.video = None;
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -2052,7 +2149,7 @@ fn run() -> Result<()> {
             shell::item(path)
         };
         let Some(first) = first else {
-            MessageBoxW(None, w!("Keine unterst\u{fc}tzten Fotos oder Videos gefunden."), w!("Flick"), MB_ICONINFORMATION);
+            MessageBoxW(None, &HSTRING::from(tr("Keine unterstützten Fotos oder Videos gefunden.")), w!("Flick"), MB_ICONINFORMATION);
             return Ok(());
         };
 
@@ -2158,6 +2255,8 @@ fn run() -> Result<()> {
             buttons: 0.0,
             buttons_at: now,
             parked: false,
+            fade: None,
+            opacity: 1.0,
             keys: keys::Bindings::load(),
             panel: None,
         }));
@@ -2191,6 +2290,9 @@ fn run() -> Result<()> {
                 wait = Some(Duration::from_millis(5));
             } else {
                 if a.dirty {
+                    if !visible && animations() {
+                        a.set_opacity(0.0);
+                    }
                     a.render()?;
                     // Einblendende Vorschaubilder verlangen sofort das naechste Bild.
                     if a.dirty {
@@ -2202,6 +2304,9 @@ fn run() -> Result<()> {
                     let max = shell::get_setting(w!("Maximized"), 0) != 0;
                     let _ = ShowWindow(hwnd, if max { SW_SHOWMAXIMIZED } else { SW_SHOW });
                     let _ = SetForegroundWindow(hwnd);
+                    if (*app).opacity < 1.0 {
+                        (*app).start_fade(false);
+                    }
                     (*app).dirty = true;
                     continue;
                 }
@@ -2222,7 +2327,7 @@ fn main() {
     std::panic::set_hook(Box::new(|i| log(|| format!("PANIC {i}"))));
     if let Err(e) = run() {
         log(|| format!("Abbruch: {e}"));
-        let t = HSTRING::from(format!("Flick konnte nicht starten:\n{}", e.message()));
+        let t = HSTRING::from(format!("{}\n{}", tr("Flick konnte nicht starten:"), e.message()));
         unsafe { MessageBoxW(None, &t, w!("Flick"), MB_ICONERROR) };
     }
 }

@@ -1,0 +1,155 @@
+//! Sprache der Oberflaeche: folgt der Windows-Anzeigesprache, Deutsch oder sonst Englisch.
+use std::sync::OnceLock;
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
+
+pub fn german() -> bool {
+    static DE: OnceLock<bool> = OnceLock::new();
+    // Die unteren 10 Bit sind die Hauptsprache, 7 steht fuer Deutsch (auch at, ch, li, lu).
+    *DE.get_or_init(|| unsafe { GetUserDefaultUILanguage() } & 0x3ff == 7)
+}
+
+/// Uebersetzt einen Oberflaechentext. Der deutsche Text ist zugleich der Schluessel.
+pub fn tr(de: &'static str) -> &'static str {
+    if german() { de } else { english(de).unwrap_or(de) }
+}
+
+fn english(de: &str) -> Option<&'static str> {
+    TABLE.iter().find(|x| x.0 == de).map(|x| x.1)
+}
+
+const TABLE: &[(&str, &str)] = &[
+    // Menue
+    ("Sortieren nach", "Sort by"),
+    ("Aufnahmedatum", "Date taken"),
+    ("Änderungsdatum", "Date modified"),
+    ("Name", "Name"),
+    ("Größe", "Size"),
+    ("Typ", "Type"),
+    ("Wie im Explorer", "Same as Explorer"),
+    ("Neueste zuerst", "Newest first"),
+    ("Älteste zuerst", "Oldest first"),
+    ("Größte zuerst", "Largest first"),
+    ("Kleinste zuerst", "Smallest first"),
+    ("Absteigend", "Descending"),
+    ("Aufsteigend", "Ascending"),
+    ("Galerie", "Gallery"),
+    ("Beim Scrollen", "While scrolling"),
+    ("Immer", "Always"),
+    ("Aus", "Off"),
+    ("Hintergrund", "Background"),
+    ("Acryl", "Acrylic"),
+    ("Transparent", "Transparent"),
+    ("Schwarz", "Black"),
+    ("Tastenbelegung …", "Key bindings …"),
+    ("Im Explorer anzeigen", "Show in Explorer"),
+    // Aktionen
+    ("Blättern", "Browse"),
+    ("Lautstärke", "Volume"),
+    ("Zoom", "Zoom"),
+    ("Nächste Datei", "Next file"),
+    ("Vorherige Datei", "Previous file"),
+    ("Erste Datei", "First file"),
+    ("Letzte Datei", "Last file"),
+    ("Lauter", "Volume up"),
+    ("Leiser", "Volume down"),
+    ("Ton aus", "Mute"),
+    ("Ton an", "Sound on"),
+    ("Pause", "Pause"),
+    ("Wiederholung", "Repeat"),
+    ("Wiederholung an", "Repeat on"),
+    ("Wiederholung aus", "Repeat off"),
+    ("Vergrößern", "Zoom in"),
+    ("Verkleinern", "Zoom out"),
+    ("Vollbild", "Full screen"),
+    ("Schließen", "Close"),
+    // Tasten
+    ("Strg + ", "Ctrl + "),
+    ("Umschalt + ", "Shift + "),
+    ("Alt + ", "Alt + "),
+    ("Mausrad", "Mouse wheel"),
+    ("Mittelklick", "Middle click"),
+    ("Maustaste 4", "Mouse button 4"),
+    ("Maustaste 5", "Mouse button 5"),
+    ("Pfeil links", "Left arrow"),
+    ("Pfeil rechts", "Right arrow"),
+    ("Pfeil hoch", "Up arrow"),
+    ("Pfeil runter", "Down arrow"),
+    ("Bild auf", "Page up"),
+    ("Bild ab", "Page down"),
+    ("Pos1", "Home"),
+    ("Ende", "End"),
+    ("Einfg", "Insert"),
+    ("Entf", "Delete"),
+    ("Rücktaste", "Backspace"),
+    ("Tab", "Tab"),
+    ("Eingabe", "Enter"),
+    ("Esc", "Esc"),
+    ("Leertaste", "Space"),
+    ("Taste", "Key"),
+    // Tastenbelegung
+    ("Tastenbelegung", "Key bindings"),
+    ("Mausrad drehen …", "Turn the wheel …"),
+    ("Taste drücken …", "Press a key …"),
+    ("Strg, Umschalt und Alt sind kombinierbar", "Ctrl, Shift and Alt can be combined"),
+    ("Klick: ändern   Rechtsklick: entfernen", "Click: change   Right-click: remove"),
+    ("Zurücksetzen", "Reset"),
+    ("Fertig", "Done"),
+    ("Alles auf Standard zurückgesetzt", "Everything reset to defaults"),
+    ("war bisher", "was previously"),
+    // Meldungen
+    ("Windows hat für dieses Video keinen passenden Decoder.", "Windows has no suitable decoder for this video."),
+    ("Windows kann dieses Bild nicht lesen.", "Windows cannot read this image."),
+    ("Keine unterstützten Fotos oder Videos gefunden.", "No supported photos or videos found."),
+    ("Flick konnte nicht starten:", "Flick could not start:"),
+    ("Fotos und Videos", "Photos and videos"),
+    ("Foto/Video", "Photo/Video"),
+    ("Schneller Foto- und Video-Viewer", "Fast photo and video viewer"),
+    ("Die Registrierung ist fehlgeschlagen.", "Registration failed."),
+    (
+        "Flick wurde abgemeldet. Die Datei flick.exe kann jetzt gelöscht werden.",
+        "Flick has been unregistered. You can now delete flick.exe.",
+    ),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Jeder in tr("...") benutzte Text und jede Menuebeschriftung braucht eine Uebersetzung.
+    #[test]
+    fn alles_uebersetzt() {
+        let src = [
+            include_str!("main.rs"),
+            include_str!("panel.rs"),
+            include_str!("keys.rs"),
+            include_str!("shell.rs"),
+            include_str!("dates.rs"),
+        ];
+        let mut n = 0;
+        for s in src {
+            for (i, _) in s.match_indices("tr(\"").filter(|x| !s[..x.0].ends_with(['_', 's'])) {
+                let part = &s[i + 4..];
+                let t = part.split('"').next().unwrap();
+                assert!(english(t).is_some(), "fehlt: {t}");
+                n += 1;
+            }
+        }
+        assert!(n > 25, "nur {n} gefunden");
+        let labels = (crate::shell::SORTS.iter().map(|x| x.1))
+            .chain(crate::backdrop::BACKDROPS.iter().map(|x| x.1))
+            .chain(crate::strip::MODES.iter().map(|x| x.1))
+            .chain(crate::keys::ACTIONS.iter().map(|x| x.label));
+        for l in labels {
+            assert!(english(l).is_some(), "fehlt: {l}");
+        }
+    }
+
+    #[test]
+    fn keine_doppelten_schluessel() {
+        let mut k: Vec<_> = TABLE.iter().map(|x| x.0).collect();
+        k.sort();
+        let n = k.len();
+        k.dedup();
+        assert_eq!(k.len(), n);
+    }
+}

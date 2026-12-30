@@ -24,11 +24,17 @@ Minimaler, schneller Foto- und Video-Viewer für Windows 10/11 (x64). Eine einze
 | Doppelklick auf ein Foto | 100 % / einpassen |
 | Maus an den unteren Rand | Galerie, bei Videos auch Zeitleiste und Lautstärkeregler |
 
-Tastatur: Pfeil links/rechts blättert, Pos1/Ende springt, Pfeil hoch/runter Lautstärke, Leertaste Pause, `M` Ton aus, `R` Wiederholung, `F11` oder Eingabe Vollbild, `Esc` verlässt das Vollbild und schließt.
+Tastatur: Pfeil links/rechts oder `A`/`D` blättert, Pos1/Ende springt, Pfeil hoch/runter Lautstärke, Leertaste Pause, `M` Ton aus, `R` Wiederholung, `F11` oder Eingabe Vollbild, `Esc` verlässt das Vollbild und schließt.
 
 Tasten, Maustasten und Mausrad-Kombinationen lassen sich ändern: Rechtsklick, dann „Tastenbelegung …“. Ein Klick auf ein Feld wartet auf die neue Eingabe, ein Rechtsklick leert es. Jede Eingabe gibt es nur einmal.
 
 Alle Einstellungen sowie Lage und Größe des Fensters werden gemerkt.
+
+Beim Öffnen und Schließen blendet das Fenster kurz ein und aus. Sind Animationseffekte in Windows abgeschaltet, entfällt das.
+
+## Sprache
+
+Flick folgt der Anzeigesprache von Windows: Deutsch auf deutschen Systemen, sonst Englisch.
 
 ## Sortierung
 
