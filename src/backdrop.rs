@@ -56,6 +56,32 @@ pub fn init(hwnd: HWND) {
     }
 }
 
+/// Versuche, siehe `probe`.
+pub fn probes(hwnd: HWND) {
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::UI::Controls::MARGINS;
+    unsafe {
+        if crate::probe("bb") {
+            let rgn = CreateRectRgn(0, 0, -1, -1);
+            let b = DWM_BLURBEHIND { dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION, fEnable: true.into(), hRgnBlur: rgn, ..Default::default() };
+            crate::log(|| format!("bb {:?}", DwmEnableBlurBehindWindow(hwnd, &b)));
+        }
+        if let Some(v) = crate::probe_val("sb") {
+            crate::log(|| format!("sb {:?}", attr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, v.parse().unwrap_or(0))));
+        }
+        if let Some(v) = crate::probe_val("nc") {
+            crate::log(|| format!("nc {:?}", attr(hwnd, DWMWA_NCRENDERING_POLICY, v.parse().unwrap_or(0))));
+        }
+        if crate::probe("cc") {
+            crate::log(|| format!("cc {:?}", attr(hwnd, DWMWA_CAPTION_COLOR, 0xFFFF_FFFE)));
+        }
+        if crate::probe("ef") {
+            let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+            crate::log(|| format!("ef {:?}", DwmExtendFrameIntoClientArea(hwnd, &m)));
+        }
+    }
+}
+
 pub fn round_corners(hwnd: HWND, on: bool) {
     let v = if on { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
     unsafe {
@@ -78,6 +104,10 @@ pub fn apply(hwnd: HWND, b: Backdrop, layer: &mut Option<Layer>) {
     }
     let old = b == Backdrop::Acrylic || (b == Backdrop::Layered && layer.is_none());
     let ok = unsafe { accent(hwnd, old) };
+    if layer.is_some() {
+        // Das Abschalten des Accents nimmt auch den Host-Hintergrund weg, danach also neu anfordern.
+        let _ = unsafe { attr(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, 1) };
+    }
     crate::log(|| format!("Hintergrund {b:?}, Ebene: {}, Accent: {old} ({ok})", layer.is_some()));
 }
 
@@ -224,6 +254,9 @@ impl IGraphicsEffectD2D1Interop_Impl for Effect_Impl {
 
 /// Ohne offizielle Dokumentation. Wird nur beim Wechsel gesetzt, nie waehrend der Blende.
 unsafe fn accent(hwnd: HWND, on: bool) -> bool {
+    if !on && crate::probe("na") {
+        return false;
+    }
     #[repr(C)]
     struct Policy {
         state: u32,
@@ -241,6 +274,11 @@ unsafe fn accent(hwnd: HWND, on: bool) -> bool {
     let Some(f) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) else { return false };
     let f: extern "system" fn(HWND, *mut Data) -> BOOL = std::mem::transmute(f);
     let mut p = Policy { state: if on { 4 } else { 0 }, flags: 0, color: 0x0100_0000, anim: 0 };
+    // acc:Zustand.Flags.Farbe
+    if let (false, Some(v)) = (on, crate::probe_val("acc")) {
+        let v: Vec<u32> = v.split('.').map(|x| u32::from_str_radix(x, 16).unwrap_or(0)).collect();
+        (p.state, p.flags, p.color) = (v[0], v[1], v[2]);
+    }
     f(hwnd, &mut Data { attr: 19, data: &mut p, size: size_of::<Policy>() }).as_bool()
 }
 
