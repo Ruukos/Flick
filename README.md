@@ -16,10 +16,11 @@ Minimaler, schneller Foto- und Video-Viewer für Windows 10/11 (x64). Eine einze
 | Ziehen am Bild | Fenster verschieben, gezoomt den Ausschnitt |
 | Ziehen am Fensterrand | Größe ändern |
 | Strg + Mausrad | an der Mausposition zoomen |
+| Lautstärkeregler unten rechts (Video) | ziehen, klicken oder Mausrad darüber; Klick auf den Lautsprecher schaltet stumm |
 | Umschalt + Mausrad | Lautstärke |
 | Klick / Doppelklick auf ein Video | Pause / Vollbild |
 | Doppelklick auf ein Foto | 100 % / einpassen |
-| Maus an den unteren Rand | Galerie und bei Videos die Zeitleiste |
+| Maus an den unteren Rand | Galerie, bei Videos auch Zeitleiste und Lautstärkeregler |
 
 Tastatur: Pfeil links/rechts blättert, Pos1/Ende springt, Pfeil hoch/runter Lautstärke, Leertaste Pause, `M` Ton aus, `R` Wiederholung, `F11` oder Eingabe Vollbild, `Esc` verlässt das Vollbild und schließt.
 

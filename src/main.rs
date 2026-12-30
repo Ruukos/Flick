@@ -112,6 +112,7 @@ enum Drag {
     Strip(i32, bool),
     Pan(i32, i32),
     Seek,
+    Volume,
 }
 
 struct App {
@@ -432,7 +433,7 @@ impl App {
         self.open_video_at = None;
         let mgr = self.video_manager();
         match mgr.and_then(|mgr| Video::open(
-            &mgr, self.hwnd, &self.path, self.gen, self.volume as f64 / 100.0, self.muted, self.repeat,
+            &mgr, self.hwnd, &self.path, self.gen, self.gain(), self.muted, self.repeat,
         )) {
             Ok(v) => self.video = Some(v),
             Err(e) => {
@@ -686,6 +687,7 @@ impl App {
                 self.label(&d, &self.scrub_text(), self.size.1 - self.strip_h() - 24.0 * self.dpi)?;
             }
             if self.bar {
+                self.draw_volume(&d)?;
                 self.draw_bar(&d);
             }
             d.EndDraw(None, None)?;
@@ -742,7 +744,67 @@ impl App {
 
     /// Linkes und rechtes Ende sowie Mitte der Zeitleiste.
     fn bar_rect(&self) -> (f32, f32, f32) {
-        (24.0 * self.dpi, self.size.0 - 24.0 * self.dpi, self.size.1 - 16.0 * self.dpi)
+        (24.0 * self.dpi, self.volume_rect().0 - 48.0 * self.dpi, self.size.1 - 16.0 * self.dpi)
+    }
+
+    /// Lautstaerkeregler unten rechts, links davon sitzt der Lautsprecher.
+    fn volume_rect(&self) -> (f32, f32, f32) {
+        let r = self.size.0 - 26.0 * self.dpi;
+        (r - (100.0 * self.dpi).min(self.size.0 * 0.2), r, self.size.1 - 16.0 * self.dpi)
+    }
+
+    unsafe fn draw_volume(&self, d: &ID2D1DeviceContext) -> Result<()> {
+        let (l, r, y) = self.volume_rect();
+        let k = self.dpi;
+        let b = &self.gfx.brush;
+        let vol = if self.muted { 0 } else { self.volume };
+        // Dunkle Unterlage, damit der Regler auch auf hellen Videos zu sehen ist.
+        b.SetColor(&rgba(0.08, 0.08, 0.08, 0.55));
+        let rect = D2D_RECT_F { left: l - 34.0 * k, top: y - 12.0 * k, right: r + 12.0 * k, bottom: y + 12.0 * k };
+        d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: 12.0 * k, radiusY: 12.0 * k }, b);
+
+        let x = l + (r - l) * vol as f32 / 100.0;
+        let h = 2.0 * k;
+        for (right, c) in [(r, rgba(0.7, 0.7, 0.7, 0.55)), (x, rgba(1.0, 1.0, 1.0, 0.95))] {
+            b.SetColor(&c);
+            let rect = D2D_RECT_F { left: l, top: y - h, right, bottom: y + h };
+            d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: h, radiusY: h }, b);
+        }
+        b.SetColor(&rgba(1.0, 1.0, 1.0, 1.0));
+        d.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { x, y }, radiusX: 6.0 * k, radiusY: 6.0 * k }, b);
+
+        // Lautsprecher
+        let o = l - 26.0 * k;
+        let p = |px: f32, py: f32| Vector2 { x: o + px * k, y: y + py * k };
+        let g = d.GetFactory()?.CreatePathGeometry()?;
+        let sink = g.Open()?;
+        sink.BeginFigure(p(0.0, -2.5), D2D1_FIGURE_BEGIN_FILLED);
+        for q in [p(3.0, -2.5), p(7.0, -6.0), p(7.0, 6.0), p(3.0, 2.5), p(0.0, 2.5)] {
+            sink.AddLine(q);
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        d.FillGeometry(&g, b, None);
+        let w = 1.4 * k;
+        if vol == 0 {
+            d.DrawLine(p(9.5, -3.0), p(15.5, 3.0), b, w, None);
+            d.DrawLine(p(9.5, 3.0), p(15.5, -3.0), b, w, None);
+        } else {
+            let waves: &[(f32, f32)] = if vol < 50 { &[(9.5, 2.5)] } else { &[(9.5, 2.5), (12.0, 5.0)] };
+            for &(wx, wy) in waves {
+                let g = d.GetFactory()?.CreatePathGeometry()?;
+                let sink = g.Open()?;
+                sink.BeginFigure(p(wx, -wy), D2D1_FIGURE_BEGIN_HOLLOW);
+                for i in -3..=4 {
+                    let t = i as f32 / 4.0;
+                    sink.AddLine(p(wx + (1.0 - t * t) * wy * 0.45, t * wy));
+                }
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                sink.Close()?;
+                d.DrawGeometry(&g, b, w, None);
+            }
+        }
+        Ok(())
     }
 
     /// Mittellinie der Galerie.
@@ -1007,10 +1069,46 @@ impl App {
         self.toast(format!("Lautstärke {} %", self.volume));
     }
 
+    /// Das Ohr hoert logarithmisch: quadratisch umgerechnet verteilt sich der Regler gleichmaessig.
+    fn gain(&self) -> f64 {
+        (self.volume as f64 / 100.0).powi(2)
+    }
+
+    fn over_volume(&self, x: i32, y: i32) -> bool {
+        let (l, r, cy) = self.volume_rect();
+        let k = self.dpi;
+        self.bar && (y as f32 - cy).abs() <= 12.0 * k && (l - 34.0 * k..=r + 12.0 * k).contains(&(x as f32))
+    }
+
+    fn volume_to(&mut self, x: i32) {
+        let (l, r, _) = self.volume_rect();
+        self.volume = ((x as f32 - l) / (r - l) * 100.0).round().clamp(0.0, 100.0) as u32;
+        self.muted = false;
+        self.apply_audio();
+        self.dirty = true;
+    }
+
+    /// Klick in der untersten Zeile: Lautsprecher oder Regler getroffen?
+    fn volume_down(&mut self, x: i32, y: i32) -> bool {
+        if !self.over_volume(x, y) {
+            return false;
+        }
+        if (x as f32) < self.volume_rect().0 - 8.0 * self.dpi {
+            self.muted = !self.muted;
+            self.apply_audio();
+            self.save();
+            self.dirty = true;
+        } else {
+            self.drag = Drag::Volume;
+            self.volume_to(x);
+        }
+        true
+    }
+
     fn apply_audio(&self) {
         if let Some(v) = &self.video {
             unsafe {
-                let _ = v.engine.SetVolume(self.volume as f64 / 100.0);
+                let _ = v.engine.SetVolume(self.gain());
                 let _ = v.engine.SetMuted(self.muted);
             }
         }
@@ -1042,7 +1140,7 @@ impl App {
     fn update_bar(&mut self) {
         let near = self.mouse.1 as f32 > self.size.1 - self.strip_h() && !self.cursor_hidden;
         self.strip.set_hover(near);
-        let on = self.kind == Kind::Video && (near || self.drag == Drag::Seek);
+        let on = self.kind == Kind::Video && (near || matches!(self.drag, Drag::Seek | Drag::Volume));
         if on != self.bar {
             self.bar = on;
             self.dirty = true;
@@ -1062,7 +1160,7 @@ impl App {
         self.wheel -= n * 120;
         if keys & 0x0008 != 0 {
             self.zoom_at(1.25f32.powi(n), x as f32, y as f32);
-        } else if keys & 0x0004 != 0 {
+        } else if keys & 0x0004 != 0 || self.over_volume(x, y) {
             self.change_volume(n * 5);
         } else {
             self.navigate(-n);
@@ -1191,6 +1289,7 @@ impl App {
             }
             Drag::Pan(..) => self.mouse_move_pan(x, y),
             Drag::Seek => self.seek_to(x),
+            Drag::Volume => self.volume_to(x),
             _ => {}
         }
         self.auto_move(x);
@@ -1208,7 +1307,9 @@ impl App {
 
     fn left_down(&mut self, x: i32, y: i32, double: bool) {
         unsafe { SetCapture(self.hwnd) };
-        if self.kind == Kind::Video && self.bar && (y as f32 - self.bar_rect().2).abs() < 11.0 * self.dpi {
+        if self.volume_down(x, y) {
+            // schon erledigt
+        } else if self.kind == Kind::Video && self.bar && (y as f32 - self.bar_rect().2).abs() < 11.0 * self.dpi {
             self.drag = Drag::Seek;
             self.seek_to(x);
         } else if self.auto.is_some() {
@@ -1255,6 +1356,7 @@ impl App {
                 self.toggle_pause();
                 self.click_paused = true;
             }
+            Drag::Volume => self.save(),
             Drag::Strip(_, true) => self.drop_strip(),
             // Kurzer Klick ohne Ziehen waehlt das Bild unter der Maus.
             Drag::Strip(x, false) => {
@@ -1310,7 +1412,9 @@ impl App {
                 need(left);
             }
         }
-        if !self.cursor_hidden && self.drag == Drag::None && self.auto.is_none() {
+        // Ruht die Maus auf Zeitleiste oder Regler, bleiben beide stehen.
+        let on_controls = self.bar && self.mouse.1 as f32 > self.size.1 - 28.0 * self.dpi;
+        if !self.cursor_hidden && self.drag == Drag::None && self.auto.is_none() && !on_controls {
             let left = CURSOR_HIDE.saturating_sub(self.mouse_at.elapsed());
             if left.is_zero() {
                 self.cursor_hidden = true;
