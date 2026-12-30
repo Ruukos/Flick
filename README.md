@@ -7,9 +7,9 @@ A minimal, fast photo and video viewer for Windows 10/11 (x64). One single file,
 Unzip the folder to a permanent location. Then either:
 
 - drag a photo, video or folder onto `flick.exe`, or start `flick.exe` and pick a file, or
-- run `Set as default.cmd` and choose Flick in the Windows settings page that opens. After that, photos and videos open in Flick with a double-click.
+- run `Setup.cmd`, click "Set as default" and choose Flick in the Windows settings page that opens. After that, photos and videos open in Flick with a double-click.
 
-`Unregister.cmd` removes all of Flick's registry entries again, including your saved settings, and its thumbnail cache. After that you can delete the folder.
+"Unregister" in the same window removes all of Flick's registry entries again, including your saved settings, and its thumbnail cache. After that you can delete the folder.
 
 Flick is not code-signed, so Windows may show a "Windows protected your PC" warning the first time you start it.
 
@@ -82,7 +82,7 @@ HDR pictures in JPEG XR format (`.jxr`, for example HDR screenshots taken by Win
     rustup target add x86_64-pc-windows-gnu
     cargo build --release --target x86_64-pc-windows-gnu
 
-On Windows, `cargo build --release` is enough. The release zip is `flick.exe` plus this readme and the two files in `scripts`. `tools/backdrop-test` is a separate helper that measures the window backgrounds on a real Windows machine. To measure timings, set the environment variable `FLICK_LOG` to a file path.
+On Windows, `cargo build --release` is enough. The release zip is `flick.exe` plus this readme and `scripts/Setup.cmd`. `tools/backdrop-test` is a separate helper that measures the window backgrounds on a real Windows machine. To measure timings, set the environment variable `FLICK_LOG` to a file path.
 
 ## License
 

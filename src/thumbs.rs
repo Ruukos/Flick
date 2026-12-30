@@ -186,9 +186,11 @@ impl Thumbs {
                 return (Ok(px), CACHE);
             }
         }
+        // HDR-Bilder so klein wie moeglich: in 1/16 der Groesse sind sie sechzigmal so schnell entpackt. Quer reicht die Hoehe.
+        let room = if own { (self.size * 8, self.size) } else { (self.size * 3, self.size * 3) };
         let (raw, from) = match (!own).then(|| unsafe { from_shell(&it.path, self.size) }) {
             Some(Ok(r)) => (Ok(r), "Windows"),
-            _ => (dec.pixels(&it.path, it.kind, (self.size * 3, self.size * 3), false), "Original"),
+            _ => (dec.pixels(&it.path, it.kind, room, false), "Original"),
         };
         let px = raw.map(|r| square(&r, self.size));
         if let (Some(d), Ok(px)) = (disk, &px) {

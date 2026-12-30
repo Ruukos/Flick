@@ -18,6 +18,14 @@ fn english(de: &str) -> Option<&'static str> {
 }
 
 const TABLE: &[(&str, &str)] = &[
+    // Einrichten
+    ("Was soll Flick tun?", "What should Flick do?"),
+    ("Flick ist zurzeit eingerichtet.", "Flick is currently set up."),
+    ("Flick ist zurzeit nicht eingerichtet.", "Flick is currently not set up."),
+    ("Flick ist eingerichtet, aber an einem anderen Ort. Richte es neu ein, damit Windows diese Datei benutzt.", "Flick is set up, but in a different location. Set it up again to make Windows use this copy."),
+    ("Als Standard einrichten\nMeldet Flick bei Windows an und öffnet die Seite, auf der du Flick als Standard-App auswählst.", "Set as default\nRegisters Flick with Windows and opens the page where you choose Flick as the default app."),
+    ("Abmelden\nEntfernt alle Einträge in Windows, die gespeicherten Einstellungen und den Vorschau-Cache.", "Unregister\nRemoves all Windows entries, your saved settings and the thumbnail cache."),
+    ("Ja: Flick als Standard einrichten\nNein: Flick abmelden und alle Einträge entfernen", "Yes: set Flick as default\nNo: unregister Flick and remove all entries"),
     // Menue
     ("Sortieren nach", "Sort by"),
     ("Aufnahmedatum", "Date taken"),
@@ -171,12 +179,14 @@ mod tests {
             include_str!("clip.rs"),
             include_str!("folders.rs"),
             include_str!("info.rs"),
+            include_str!("setup.rs"),
         ];
         let mut n = 0;
         for s in src {
             for (i, _) in s.match_indices("tr(\"").filter(|x| !s[..x.0].ends_with(['_', 's'])) {
                 let part = &s[i + 4..];
-                let t = part.split('"').next().unwrap();
+                let t = part.split('"').next().unwrap().replace("\\n", "\n");
+                let t = t.as_str();
                 assert!(english(t).is_some(), "fehlt: {t}");
                 n += 1;
             }

@@ -225,6 +225,16 @@ fn set_str(key: &str, name: &str, val: &str) -> bool {
     }
 }
 
+/// Ist Flick angemeldet, und zwar mit dieser Datei? None = gar nicht.
+pub fn registered() -> Option<bool> {
+    let mut buf = [0u16; 1024];
+    let mut n = size_of_val(&buf) as u32;
+    let k = w!("Software\\Classes\\Flick.Media\\shell\\open\\command");
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, k, None, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as _), Some(&mut n)) };
+    let exe = std::env::current_exe().unwrap_or_default().display().to_string().to_lowercase();
+    (r == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&buf[..n as usize / 2]).to_lowercase().starts_with(&format!("\"{exe}\"")))
+}
+
 /// Traegt Flick nur fuer den aktuellen Benutzer als moegliche Standard-App ein.
 pub fn register() {
     let exe = std::env::current_exe().unwrap_or_default().display().to_string();

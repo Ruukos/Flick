@@ -13,14 +13,20 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 const ORDER: [i32; 11] = [0, 1, 2, -1, 3, 4, -2, 5, 6, 7, 8];
 /// Grenze fuer vorausgeladene Bilder. Aktuelles Bild und direkte Nachbarn sind ausgenommen.
 const BUDGET: usize = 640 << 20;
-/// HDR-Bilder brauchen zum Entpacken ein Vielfaches anderer Bilder. Die naechstgelegenen bleiben deshalb
+/// HDR-Bilder (JPEG XR) brauchen zum Entpacken ein Vielfaches anderer Bilder. Die naechstgelegenen bleiben deshalb
 /// auch ausserhalb von ORDER im Speicher und werden im Voraus geladen.
+///
+/// Der Decoder von Windows sperrt sich gegen sich selbst: Auf einem Rechner mit 16 Kernen dauerte ein 4K-Bild allein
+/// 0,5 s, sechs gleichzeitig je 3 bis 4 s, und das Zeichnen stockte. Darum wird immer nur eines ganz entpackt. Vorher
+/// gibt es von jedem eine Schnellfassung in einem Viertel der Aufloesung (0,07 s).
 const HDR_BUDGET: usize = 512 << 20;
 
 #[derive(Clone)]
 pub enum Slot {
     Loading,
     Ready(Arc<Picture>),
+    /// Schnellfassung eines HDR-Bilds (falls es eine gibt), das ganze Bild fehlt noch.
+    Quick(Option<Arc<Picture>>),
     Failed,
 }
 
@@ -36,7 +42,10 @@ pub struct State {
     full_loading: bool,
     /// Plaetze der moeglichen HDR-Bilder in der Liste.
     hdr: Vec<usize>,
-    hdr_loading: bool,
+    /// Ein HDR-Bild wird gerade ganz entpackt.
+    hdr_busy: bool,
+    /// So viele Schnellfassungen sind gerade in Arbeit.
+    quick_busy: usize,
 }
 
 /// Was next_job ausgesucht hat.
@@ -44,8 +53,8 @@ pub struct State {
 enum Job {
     Screen,
     Full,
-    /// HDR-Bild auf Vorrat, davon laeuft immer nur eines.
-    Stock,
+    /// Schnellfassung eines HDR-Bilds.
+    Quick,
 }
 
 pub struct Cache {
@@ -84,6 +93,10 @@ impl State {
                     }
                     keep.push(it.path.clone());
                 }
+                Some(Slot::Quick(_)) => {
+                    keep.push(it.path.clone());
+                    missing = missing.or(Some(i));
+                }
                 Some(_) => keep.push(it.path.clone()),
                 None => missing = missing.or(Some(i)),
             }
@@ -107,17 +120,31 @@ impl State {
         let count = if self.only_current { 1 } else { ORDER.len() };
         for (n, &o) in ORDER.iter().enumerate().take(count) {
             let Some(it) = self.at(o).cloned() else { continue };
+            let hdr = it.kind == Kind::Image && crate::hdr::likely(&it.path);
             match self.slots.get(&it.path) {
+                None if hdr => {
+                    // Fuer das aktuelle Bild bleibt immer ein Platz frei.
+                    if self.quick_busy < if n == 0 { 2 } else { 1 } {
+                        self.quick_busy += 1;
+                        self.slots.insert(it.path.clone(), Slot::Loading);
+                        return Some((it, Job::Quick));
+                    }
+                }
+                Some(Slot::Quick(_)) if n == 0 && !self.hdr_busy => {
+                    self.hdr_busy = true;
+                    return Some((it, Job::Screen));
+                }
                 None if n < 4 || used < BUDGET => {
                     self.slots.insert(it.path.clone(), Slot::Loading);
                     return Some((it, Job::Screen));
                 }
                 Some(Slot::Ready(p)) => {
                     used += p.bytes();
-                    if n == 0 && !self.full_loading && self.want_full.as_ref() == Some(&it.path) {
+                    if n == 0 && !self.full_loading && !(hdr && self.hdr_busy) && self.want_full.as_ref() == Some(&it.path) {
                         self.want_full = None;
                         if !p.is_full() {
                             self.full_loading = true;
+                            self.hdr_busy |= hdr;
                             return Some((it, Job::Full));
                         }
                     }
@@ -125,14 +152,19 @@ impl State {
                 _ => {}
             }
         }
-        if !self.only_current && !self.hdr_loading && !self.hdr.is_empty() {
-            if let Some(it) = self.stock().1 {
-                self.hdr_loading = true;
-                self.slots.insert(it.path.clone(), Slot::Loading);
-                return Some((it, Job::Stock));
-            }
+        if self.hdr_busy || self.only_current || self.hdr.is_empty() {
+            return None;
         }
-        None
+        // Solange das aktuelle Bild nicht fertig ist, haette es sonst Konkurrenz.
+        if self.at(0).is_some_and(|i| matches!(self.slots.get(&i.path), Some(Slot::Loading | Slot::Quick(_)))) {
+            return None;
+        }
+        // Erst die Nachbarn in Scrollrichtung, dann der Vorrat.
+        let near = ORDER.iter().filter_map(|&o| self.at(o)).find(|i| matches!(self.slots.get(&i.path), Some(Slot::Quick(_))));
+        let it = near.cloned().or_else(|| self.stock().1)?;
+        self.hdr_busy = true;
+        self.slots.entry(it.path.clone()).or_insert(Slot::Quick(None));
+        Some((it, Job::Screen))
     }
 }
 
@@ -169,16 +201,21 @@ impl Cache {
                 st = self.cv.wait(st).unwrap();
                 continue;
             };
-            let current = st.list.get(st.cur).is_some_and(|c| c.path == item.path);
             drop(st);
+            let hdr = item.kind == Kind::Image && crate::hdr::likely(&item.path);
+            if job == Job::Quick {
+                let p = dec.quick(&item.path).map(Arc::new);
+                st = self.st.lock().unwrap();
+                st.quick_busy -= 1;
+                st.slots.insert(item.path.clone(), Slot::Quick(p));
+                drop(st);
+                self.ready(&item.path);
+                self.cv.notify_all();
+                st = self.st.lock().unwrap();
+                continue;
+            }
             let full = job == Job::Full;
             let t = std::time::Instant::now();
-            if current && job == Job::Screen {
-                if let Some(p) = dec.quick(&item.path) {
-                    self.st.lock().unwrap().slots.insert(item.path.clone(), Slot::Ready(Arc::new(p)));
-                    self.ready(&item.path);
-                }
-            }
             let r = dec.load(&item.path, item.kind, self.screen, full);
             crate::log(|| {
                 let name = item.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -188,14 +225,14 @@ impl Cache {
                 }
             });
             st = self.st.lock().unwrap();
-            match job {
-                Job::Full => st.full_loading = false,
-                Job::Stock => st.hdr_loading = false,
-                Job::Screen => {}
+            if full {
+                st.full_loading = false;
+            }
+            if hdr {
+                st.hdr_busy = false;
+                self.cv.notify_all();
             }
             match r {
-                // Hinter der Schnellfassung kann inzwischen schon die volle Aufloesung fertig geworden sein.
-                Ok(p) if !full && matches!(st.slots.get(&item.path), Some(Slot::Ready(old)) if old.w > p.w) => {}
                 Ok(p) => {
                     st.slots.insert(item.path.clone(), Slot::Ready(Arc::new(p)));
                 }
@@ -235,28 +272,60 @@ mod tests {
         st
     }
 
-    /// Arbeitet alles ab, ohne wirklich zu dekodieren.
-    fn run(st: &mut State) -> Vec<(PathBuf, Job)> {
+    /// Beendet einen Auftrag, ohne wirklich zu dekodieren.
+    fn finish(st: &mut State, path: PathBuf, job: Job) {
+        if job == Job::Quick {
+            st.quick_busy -= 1;
+            st.slots.insert(path, Slot::Quick(None));
+        } else {
+            st.hdr_busy &= !crate::hdr::likely(&path);
+            st.slots.insert(path, Slot::Failed);
+        }
+    }
+
+    fn run(st: &mut State) -> Vec<(String, Job)> {
         let mut done = vec![];
         while let Some((it, job)) = st.next_job() {
             assert!(done.len() < 1000, "laedt endlos");
-            st.hdr_loading = false;
-            st.slots.insert(it.path.clone(), Slot::Failed);
-            done.push((it.path, job));
+            done.push((it.path.display().to_string(), job));
+            finish(st, it.path, job);
         }
         done
+    }
+
+    fn jxr(v: Vec<(String, Job)>, job: Job) -> Vec<String> {
+        v.into_iter().filter(|j| j.1 == job && j.0.ends_with("jxr")).map(|j| j.0).collect()
     }
 
     #[test]
     fn hdr_bilder_bleiben_nach_schnellem_scrollen() {
         let mut st = state(300, &[3, 40, 290]);
-        let stock: Vec<_> = run(&mut st).into_iter().filter(|j| j.1 == Job::Stock).map(|j| j.0).collect();
-        assert_eq!(stock, [PathBuf::from("40.jxr"), PathBuf::from("290.jxr")]);
+        assert_eq!(jxr(run(&mut st), Job::Screen), ["3.jxr", "40.jxr", "290.jxr"]);
         st.cur = 200;
         run(&mut st);
         st.cur = 3;
-        assert!(!run(&mut st).iter().any(|j| j.0.extension().is_some_and(|e| e == "jxr")));
+        let v = run(&mut st);
+        assert!(!v.iter().any(|j| j.0.ends_with("jxr")), "{v:?}");
         assert!(st.slots.len() <= ORDER.len() + 3);
+    }
+
+    #[test]
+    fn immer_nur_ein_hdr_bild_ganz_und_das_aktuelle_zuerst() {
+        let all: Vec<usize> = (0..30).collect();
+        let mut st = state(30, &all);
+        let quick: Vec<_> = std::iter::from_fn(|| st.next_job()).collect();
+        // Nur das aktuelle, fuer Nachbarn ist erst danach Platz.
+        assert_eq!(quick.iter().map(|q| (q.0.path.display().to_string(), q.1)).collect::<Vec<_>>(), [("0.jxr".into(), Job::Quick)]);
+        finish(&mut st, "0.jxr".into(), Job::Quick);
+        let next: Vec<_> = std::iter::from_fn(|| st.next_job()).map(|q| (q.0.path.display().to_string(), q.1)).collect();
+        assert_eq!(next, [("0.jxr".into(), Job::Screen), ("1.jxr".into(), Job::Quick)]);
+        // Weitergeblaettert, waehrend 0 noch laeuft: die Schnellfassung wartet nicht darauf.
+        st.cur = 5;
+        assert!(st.next_job().is_some_and(|j| j.0.path == PathBuf::from("5.jxr") && j.1 == Job::Quick));
+        finish(&mut st, "5.jxr".into(), Job::Quick);
+        finish(&mut st, "0.jxr".into(), Job::Screen);
+        assert!(st.next_job().is_some_and(|j| j.0.path == PathBuf::from("5.jxr") && j.1 == Job::Screen));
+        assert!(st.next_job().is_none());
     }
 
     #[test]
