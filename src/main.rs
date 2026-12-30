@@ -162,6 +162,8 @@ struct App {
     mouse: (i32, i32),
     mouse_at: Instant,
     cursor_hidden: bool,
+    /// Menue, Dialog oder Fensterziehen: Windows behaelt die Mausbewegungen dann fuer sich.
+    modal: bool,
     /// Gedrueckte Maustaste, wirkt erst beim Loslassen.
     pressed: keys::Input,
     bar: bool,
@@ -1705,6 +1707,17 @@ impl App {
         }
     }
 
+    /// Solange Windows die Maus fuehrt, den Zeiger zeigen. Er kaeme sonst nicht zurueck, weil hier keine
+    /// Bewegung ankommt.
+    fn set_modal(&mut self, on: bool) {
+        self.modal = on;
+        self.mouse_at = Instant::now();
+        if self.cursor_hidden {
+            self.cursor_hidden = false;
+            unsafe { SetCursor(LoadCursorW(None, IDC_ARROW).ok()) };
+        }
+    }
+
     fn mouse_move(&mut self, x: i32, y: i32) {
         if (x, y) == self.mouse {
             return;
@@ -1890,7 +1903,7 @@ impl App {
         // Ruht die Maus auf Zeitleiste oder Regler, bleiben beide stehen.
         let on_controls = self.bar && self.mouse.1 as f32 > self.size.1 - 28.0 * self.dpi;
         let on_button = self.button_at(self.mouse.0, self.mouse.1).is_some();
-        if !self.cursor_hidden && self.drag == Drag::None && self.auto.is_none() && !on_controls && !on_button && self.panel.is_none() {
+        if !self.modal && !self.cursor_hidden && self.drag == Drag::None && self.auto.is_none() && !on_controls && !on_button && self.panel.is_none() {
             let left = CURSOR_HIDE.saturating_sub(self.mouse_at.elapsed());
             if left.is_zero() {
                 self.cursor_hidden = true;
@@ -2181,9 +2194,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             return LRESULT(0);
         }
         WM_MENU => {
+            (*p).set_modal(true);
             if let Err(e) = show_menu(hwnd, p) {
                 log(|| format!("Menue: {e}"));
             }
+            (*p).set_modal(false);
             return LRESULT(0);
         }
         // Taste schon wieder los: sonst klebt das Fenster bis zum naechsten Klick an der Maus.
@@ -2191,10 +2206,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             return LRESULT(0);
         }
         WM_ENTERSIZEMOVE => {
+            (*p).set_modal(true);
             SetTimer(Some(hwnd), TICK, 10, None);
             return LRESULT(0);
         }
         WM_EXITSIZEMOVE => {
+            (*p).set_modal(false);
             let _ = KillTimer(Some(hwnd), TICK);
             return LRESULT(0);
         }
@@ -2493,6 +2510,7 @@ fn run() -> Result<()> {
             mouse: (pt.x - r.left, pt.y - r.top),
             mouse_at: now,
             cursor_hidden: true,
+            modal: false,
             pressed: 0,
             bar: false,
             toast: None,
