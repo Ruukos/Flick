@@ -5,7 +5,11 @@ use std::path::Path;
 use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS};
 
 /// Ab diesem Abstand vom Rand erscheint die Leiste, bis zum zweiten bleibt sie bedienbar.
-const EDGE: f32 = 40.0;
+const EDGE: f32 = 100.0;
+/// So weit darf die Maus neben dem Fenster stehen, ohne dass die Leiste verschwindet.
+const BESIDE: f32 = 24.0;
+/// Streifen am Fensterrand, in dem Windows die Groesse aendert und keine Bewegung meldet.
+const BORDER: f32 = 7.0;
 const WIDE: f32 = 320.0;
 /// Mitte der Vorschaubilder und Beginn der Namen.
 const MID: f32 = 66.0;
@@ -60,8 +64,12 @@ pub struct Rail {
     loading: bool,
     /// Schritte, die vor der ersten Liste kamen.
     queued: i32,
-    /// Den ausgewaehlten Ordner oeffnen, sobald die Liste da ist.
-    open_first: bool,
+    /// Ebene der zuletzt angeforderten Liste.
+    target: Option<PathBuf>,
+    /// Gerade erst hineingegangen, noch ist kein Ordner gewaehlt.
+    fresh: bool,
+    /// Zuletzt angeklickter Ordner. Er rollt sofort in die Mitte, der Doppelklick meint aber noch ihn.
+    clicked: Option<PathBuf>,
     open_at: Option<Instant>,
     last_step: Instant,
     seen: Option<std::ops::Range<usize>>,
@@ -86,7 +94,9 @@ impl Rail {
             gen: 0,
             loading: false,
             queued: 0,
-            open_first: false,
+            target: None,
+            fresh: false,
+            clicked: None,
             open_at: None,
             last_step: Instant::now(),
             seen: None,
@@ -172,7 +182,7 @@ fn load(hwnd: usize, gen: usize, dir: Option<PathBuf>, focus: Option<PathBuf>) {
         std::thread::spawn(move || {
             let _ = tx.send(count_all(&all));
         });
-        let full = rx.recv_timeout(Duration::from_millis(120)).or_else(|_| {
+        let full = rx.recv_timeout(Duration::from_millis(40)).or_else(|_| {
             let list = paths.into_iter().map(|path| Folder { path, count: None, cover: None }).collect();
             send(hwnd, Found { gen, dir: dir.clone(), list });
             rx.recv()
@@ -212,16 +222,17 @@ impl App {
         r.loading = true;
         r.focus = focus.clone();
         r.open_at = None;
-        r.open_first = false;
+        r.fresh = focus.is_none();
+        r.target = dir.clone();
         load(self.hwnd.0 as usize, r.gen, dir, focus);
     }
 
     /// Beim Erscheinen immer am Ordner der gezeigten Datei beginnen.
     fn rail_begin(&mut self) {
-        if self.rail.strip.alpha > 0.0 || self.rail.loading {
+        let Some(here) = self.folder() else { return };
+        if self.rail.strip.alpha > 0.0 || (self.rail.loading && self.rail.focus.as_ref() == Some(&here)) {
             return;
         }
-        let Some(here) = self.folder() else { return };
         // Was von vorhin bekannt ist, sofort zeigen und nebenbei auffrischen.
         let up = here.parent().map(Path::to_path_buf);
         match self.rail.list.iter().position(|f| f.path == here).filter(|_| self.rail.dir == up) {
@@ -263,16 +274,62 @@ impl App {
         if self.rail_right() { TOP + BELOW } else { TOP }
     }
 
+    /// Liest die Ordner schon, bevor die Maus den Rand erreicht.
+    fn rail_prepare(&mut self) {
+        let known = |r: &Rail, here: &PathBuf| r.focus.as_ref() == Some(here) || r.list.iter().any(|f| f.path == *here);
+        if self.rail.strip.alpha == 0.0 && self.folder().is_some_and(|h| !known(&self.rail, &h)) {
+            self.rail_begin();
+        }
+    }
+
+    /// Steht die Maus neben dem Fenster oder auf dessen Rand, hoechstens so weit entfernt?
+    fn rail_beside(&self, far: f32) -> bool {
+        let mut p = POINT::default();
+        unsafe {
+            if GetCursorPos(&mut p).is_err() || !ScreenToClient(self.hwnd, &mut p).as_bool() {
+                return false;
+            }
+        }
+        let x = self.rail_x(p.x as f32);
+        x < BORDER * self.dpi && x > -far * self.dpi && self.rail_free(p.y as f32)
+    }
+
+    /// Hoehe, in der die Leiste bedient wird.
+    fn rail_free(&self, y: f32) -> bool {
+        let caption = self.rail_right() && y < (BTN_H + 2.0 * BTN_M) * self.dpi;
+        y >= 0.0 && y <= self.size.1 - self.strip_h() && !caption
+    }
+
+    fn rail_ready(&self) -> bool {
+        self.rail.side != Side::Off && self.panel.is_none() && matches!(self.drag, Drag::None) && self.auto.is_none()
+    }
+
+    /// Die Maus hat das Fenster verlassen. War sie zu schnell fuer die Leiste, kommt diese trotzdem.
+    pub fn rail_leave(&mut self) {
+        if self.rail_ready() && !self.modal && self.rail_beside(f32::MAX) {
+            self.rail_begin();
+            self.rail.strip.poke();
+            self.rail.strip.set_hover(self.rail_beside(BESIDE));
+            self.dirty = true;
+        }
+    }
+
     /// Mausposition auswerten. Am unteren Rand haben Galerie und Lautstaerke Vorrang, oben rechts die Fensterknoepfe.
     pub fn rail_hover(&mut self) {
         let (x, y) = (self.rail_x(self.mouse.0 as f32), self.mouse.1 as f32);
         let was = self.rail.strip.hover;
-        let zone = if was { WIDE } else { EDGE } * self.dpi;
-        let free = self.panel.is_none() && matches!(self.drag, Drag::None) && self.auto.is_none();
-        let low = y > self.size.1 - self.strip_h();
-        let caption = self.rail_right() && y < (BTN_H + 2.0 * BTN_M) * self.dpi;
-        let on = self.rail.side != Side::Off && self.mouse.0 >= 0 && y >= 0.0;
-        let near = on && x >= 0.0 && x < zone && !low && !caption && !self.cursor_hidden && (free || was);
+        // Solange sie noch zu sehen ist, reicht der ganze Streifen.
+        let open = was || self.rail.strip.alpha > 0.3;
+        let zone = if open { WIDE * self.dpi } else { (EDGE * self.dpi).min(self.size.0 * 0.25) };
+        let ready = self.rail_ready();
+        let near = if self.mouse.0 < 0 {
+            was && ready && self.rail_beside(BESIDE)
+        } else {
+            x >= 0.0 && x < zone && self.rail_free(y) && !self.cursor_hidden && ready
+        };
+        if ready && self.mouse.0 >= 0 {
+            self.rail_prepare();
+        }
         self.rail.strip.set_hover(near);
         if near && !was {
             self.rail_begin();
@@ -289,8 +346,10 @@ impl App {
             return;
         }
         let max = self.rail.list.len() as i64 - 1;
+        // Nach dem Hineingehen waehlt die erste Raste den ersten Ordner.
+        let n = if self.rail.fresh { 0 } else { n };
         let i = (self.rail.sel as i64 + n as i64).clamp(0, max.max(0)) as usize;
-        if i != self.rail.sel {
+        if i != self.rail.sel || self.rail.fresh {
             let fast = self.rail.last_step.elapsed() < Duration::from_millis(300);
             self.rail.last_step = Instant::now();
             self.rail_select(i, if fast { REST } else { Duration::ZERO });
@@ -301,6 +360,7 @@ impl App {
         let Some(f) = self.rail.list.get(i) else { return };
         self.rail.focus = Some(f.path.clone());
         self.rail.sel = i;
+        self.rail.fresh = false;
         self.rail.open_at = Some(Instant::now() + after);
         self.dirty = true;
     }
@@ -314,17 +374,17 @@ impl App {
         if n != 0 {
             self.rail_step(n);
         }
-        // Erst wenn gezaehlt ist, sind leere Ordner aussortiert.
-        let counted = self.rail.list.first().is_none_or(|f| f.count.is_some());
-        if counted && std::mem::take(&mut self.rail.open_first) {
-            self.rail_select(self.rail.sel, Duration::ZERO);
-        }
         self.dirty = true;
     }
 
     /// Animation, faellige Ordnerwechsel und Vorschaubilder. Liefert, wann es weitergeht.
     pub fn update_rail(&mut self) -> Option<Duration> {
         let mut wait = None;
+        if self.mouse.0 < 0 && self.rail.strip.hover {
+            // Ausserhalb kommen keine Mausbewegungen an.
+            self.rail_hover();
+            wait = Some(Duration::from_millis(60));
+        }
         if let Some(t) = self.rail.open_at {
             let left = t.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -335,7 +395,7 @@ impl App {
                     self.open_folder(f.path);
                 }
             } else {
-                wait = Some(left);
+                wait = Some(wait.map_or(left, |w: Duration| w.min(left)));
             }
         }
         let r = &mut self.rail;
@@ -371,6 +431,9 @@ impl App {
             return None;
         }
         let (x, y) = (self.rail_x(x as f32) / self.dpi, y as f32 / self.dpi);
+        if !(0.0..WIDE).contains(&x) || y < 0.0 {
+            return None;
+        }
         if y < self.rail_top() {
             return (self.rail_up().is_some() && x < 220.0).then_some(Hit::Up);
         }
@@ -385,20 +448,37 @@ impl App {
         None
     }
 
+    /// Eine Ebene hoeher. Mehrmals schnell hintereinander geht es entsprechend weiter hinauf.
+    pub fn rail_go_up(&mut self) {
+        if let Some(here) = self.rail.target.clone() {
+            self.rail_load(here.parent().map(Path::to_path_buf), Some(here));
+        }
+    }
+
+    /// Zeigt die Unterordner. Das Bild bleibt, bis einer davon gewaehlt wird.
+    fn rail_into(&mut self, dir: PathBuf) {
+        let subs = self.rail.list.iter().find(|f| f.path == dir).and_then(|f| f.count).map(|c| c.1);
+        if subs == Some(0) {
+            self.toast(tr("Keine Unterordner").into());
+        } else {
+            self.rail_load(Some(dir), None);
+        }
+    }
+
     /// Klick in der Leiste. Liefert false, wenn er nichts getroffen hat.
-    pub fn rail_click(&mut self, x: i32, y: i32) -> bool {
+    pub fn rail_click(&mut self, x: i32, y: i32, double: bool) -> bool {
+        let before = self.rail.clicked.take().filter(|_| double && self.rail.strip.hover);
+        if let Some(dir) = before {
+            self.rail_into(dir);
+            return true;
+        }
         match self.rail_hit(x, y) {
-            Some(Hit::Up) => {
-                let here = self.rail.dir.clone();
-                let up = here.as_ref().and_then(|d| d.parent()).map(Path::to_path_buf);
-                self.rail_load(up, here);
+            Some(Hit::Up) => self.rail_go_up(),
+            Some(Hit::Into) => self.rail_into(self.rail.list[self.rail.sel].path.clone()),
+            Some(Hit::Folder(i)) => {
+                self.rail_select(i, Duration::ZERO);
+                self.rail.clicked = self.rail.focus.clone();
             }
-            Some(Hit::Into) => {
-                let dir = self.rail.list[self.rail.sel].path.clone();
-                self.rail_load(Some(dir), None);
-                self.rail.open_first = true;
-            }
-            Some(Hit::Folder(i)) => self.rail_select(i, Duration::ZERO),
             None => return false,
         }
         true
@@ -433,7 +513,7 @@ impl App {
 
     pub unsafe fn draw_rail(&mut self, d: &ID2D1DeviceContext) -> Result<()> {
         let a = self.rail.strip.alpha;
-        if a <= 0.0 || (self.rail.list.is_empty() && self.rail.loading) {
+        if a <= 0.0 {
             return Ok(());
         }
         let k = self.dpi;
@@ -450,6 +530,9 @@ impl App {
         let left = if self.rail_right() { self.size.0 - wide } else { 0.0 };
         d.FillRectangle(&D2D_RECT_F { left, top: 0.0, right: left + wide, bottom: self.size.1 }, &shade);
 
+        if self.rail.list.is_empty() && self.rail.loading {
+            return Ok(());
+        }
         let hit = self.rail_hit(self.mouse.0, self.mouse.1);
         let (cx, mid) = (self.rail_x((MID - (1.0 - a) * 24.0) * k), self.rail_mid());
         let (top, low) = (self.rail_top() * k, self.size.1 - self.strip_h() * self.strip.alpha);
@@ -484,7 +567,7 @@ impl App {
                 }
                 self.dirty |= fresh < 1.0;
             }
-            if grow > 0.0 {
+            if grow > 0.0 && !self.rail.fresh {
                 b.SetColor(&rgba(1.0, 1.0, 1.0, a * grow));
                 let g = 2.0 * k;
                 let rect = D2D_RECT_F { left: rect.left - g, top: rect.top - g, right: rect.right + g, bottom: rect.bottom + g };

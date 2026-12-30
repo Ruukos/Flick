@@ -48,7 +48,7 @@ pub fn fill(items: &mut [Item]) {
     *CACHE.lock().unwrap() = Some(known);
 }
 
-fn read(p: &Path) -> Option<u64> {
+pub fn read(p: &Path) -> Option<u64> {
     let ext = p.extension()?.to_string_lossy().to_ascii_lowercase();
     match ext.as_str() {
         "mp4" | "m4v" | "mov" | "3gp" | "3g2" => mp4(p),
@@ -59,21 +59,25 @@ fn read(p: &Path) -> Option<u64> {
     }
 }
 
-fn head(p: &Path, n: u64) -> Option<Vec<u8>> {
+pub fn head(p: &Path, n: u64) -> Option<Vec<u8>> {
     let mut v = Vec::new();
     File::open(p).ok()?.take(n).read_to_end(&mut v).ok()?;
     Some(v)
 }
 
-/// Sucht den TIFF-Block (EXIF) und liest DateTimeOriginal.
-pub fn exif(d: &[u8]) -> Option<u64> {
+/// Sucht den TIFF-Block mit den EXIF-Angaben.
+pub fn tiff(d: &[u8]) -> Option<&[u8]> {
     let tiff = |s: &[u8]| s.starts_with(b"II*\0") || s.starts_with(b"MM\0*");
-    let t = if tiff(d) {
-        d
-    } else {
-        let i = d.windows(10).position(|w| &w[..6] == b"Exif\0\0" && tiff(&w[6..]))?;
-        &d[i + 6..]
-    };
+    if tiff(d) {
+        return Some(d);
+    }
+    let i = d.windows(10).position(|w| &w[..6] == b"Exif\0\0" && tiff(&w[6..]))?;
+    Some(&d[i + 6..])
+}
+
+/// Sucht die EXIF-Angaben und liest DateTimeOriginal.
+pub fn exif(d: &[u8]) -> Option<u64> {
+    let t = tiff(d)?;
     let le = t[0] == b'I';
     let u16_ = |o: usize| {
         let b: [u8; 2] = t.get(o..o + 2)?.try_into().ok()?;
@@ -112,6 +116,21 @@ pub fn ticks(f: FILETIME) -> u64 {
     (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64
 }
 
+fn local(t: u64) -> Option<SYSTEMTIME> {
+    let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
+    let (mut utc, mut l) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut l).ok()?;
+    }
+    Some(l)
+}
+
+/// Datum und Uhrzeit: "17. März 2024, 14:05".
+pub fn moment(t: u64) -> String {
+    local(t).map_or(String::new(), |l| format!("{}, {}:{:02}", text(t), l.wHour, l.wMinute))
+}
+
 /// "17. März 2024" oder "17 March 2024" in Ortszeit.
 pub fn text(t: u64) -> String {
     const M: [&str; 12] = [
@@ -122,13 +141,7 @@ pub fn text(t: u64) -> String {
         "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
         "December",
     ];
-    let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
-    let (mut utc, mut l) = (SYSTEMTIME::default(), SYSTEMTIME::default());
-    unsafe {
-        if FileTimeToSystemTime(&ft, &mut utc).is_err() || SystemTimeToTzSpecificLocalTime(None, &utc, &mut l).is_err() {
-            return String::new();
-        }
-    }
+    let Some(l) = local(t) else { return String::new() };
     let de = crate::lang::german();
     let m = (if de { M } else { E })[(l.wMonth as usize).clamp(1, 12) - 1];
     format!("{}{} {m} {}", l.wDay, if de { "." } else { "" }, l.wYear)

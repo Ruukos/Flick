@@ -34,7 +34,8 @@ Flick is not code-signed, so Windows may show a "Windows protected your PC" warn
 | Move the mouse to the top right corner | shows minimize, maximize and close |
 | Click / double-click a video | pause / full screen |
 | Double-click a photo | 100 % / fit to window |
-| Move the mouse to the left edge (or the right one, see below) | folder bar: the wheel or a click opens the neighbouring folders, the folder count with `›` goes into subfolders, `↑` goes up one level |
+| Move the mouse to the left edge (or the right one, see below) | folder bar: the wheel or a click opens a folder, a double-click shows its subfolders, a right-click goes up one level |
+| Move the mouse to the top center | file name with details: resolution, size, dates, camera and exposure, or length, frame rate, codec and bit rate |
 | Move the mouse to the bottom edge | gallery, plus timeline and volume slider for videos |
 
 Keyboard: left/right arrow or `A`/`D` to browse, Home/End to jump to the first or last file, Page Down/Page Up for the next or previous folder, O to switch the folder bar between left and right, `W` or up arrow to seek forward and `S` or down arrow to seek back in a video (hold to keep going), Shift + up/down arrow for volume, Space to pause, `M` to mute, `R` to toggle repeat, `F11` or Enter for full screen, `Esc` to leave full screen and to close.

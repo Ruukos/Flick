@@ -7,6 +7,7 @@ mod dates;
 mod decode;
 mod disk;
 mod folders;
+mod info;
 mod keys;
 mod lang;
 mod panel;
@@ -62,6 +63,8 @@ const WM_DONE: u32 = WM_APP + 7;
 pub const WM_COPIED: u32 = WM_APP + 8;
 /// Ordner fuer die linke Leiste sind gelesen.
 pub const WM_FOLDERS: u32 = WM_APP + 9;
+/// Angaben zur Datei sind gelesen.
+pub const WM_INFO: u32 = WM_APP + 10;
 /// Haelt Video und Animationen am Laufen, waehrend Windows das Fenster verschiebt oder ein Menue zeigt.
 const TICK: usize = 1;
 /// Beendet auch dann, wenn beim Ausblenden nicht mehr gezeichnet wird (z. B. minimiert).
@@ -198,6 +201,8 @@ struct App {
     opening: Option<usize>,
     rail: folders::Rail,
     title: Title,
+    info: Option<info::Info>,
+    info_busy: bool,
     origin: usize,
     sort: SortKey,
     desc: bool,
@@ -430,6 +435,7 @@ impl App {
             .map(|i| i.path.clone())
             .collect();
         drop(old);
+        self.info = None;
         self.forget(&changed);
         self.list = Arc::new(list);
         self.cur = i;
@@ -908,7 +914,7 @@ impl App {
     }
 
     /// Dateiname oben in der Mitte, zwischen den Fensterknoepfen und ihrem Gegenueber.
-    unsafe fn draw_title(&self, d: &ID2D1DeviceContext) -> Result<()> {
+    unsafe fn draw_title(&mut self, d: &ID2D1DeviceContext) -> Result<()> {
         let (k, a) = (self.dpi, self.title.alpha);
         let name: Vec<u16> = self.path.file_name().unwrap_or_default().to_string_lossy().encode_utf16().collect();
         let w = (self.size.0 - 2.0 * (3.0 * BTN_W + BTN_M + 34.0) * k).max(60.0 * k);
@@ -921,13 +927,101 @@ impl App {
         let mut m = DWRITE_TEXT_METRICS::default();
         l.GetMetrics(&mut m)?;
         let (cx, pw) = (self.size.0 / 2.0, m.width.min(w) / 2.0 + 14.0 * k);
+        self.title.half = pw;
         let rect = D2D_RECT_F { left: cx - pw, top: t, right: cx + pw, bottom: t + h };
         let b = &self.gfx.brush;
         b.SetColor(&rgba(0.08, 0.08, 0.08, 0.7 * a));
         d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: 8.0 * k, radiusY: 8.0 * k }, b);
         b.SetColor(&rgba(1.0, 1.0, 1.0, a));
         d.DrawTextLayout(Vector2 { x: cx - w / 2.0, y: t }, &l, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if self.title.open > 0.0 {
+            self.draw_info(d, a * self.title.open)?;
+        }
         Ok(())
+    }
+
+    /// Lage des Feldes mit den Angaben: halbe Breite, oben, Zeilenhoehe.
+    fn info_box(&self) -> (f32, f32, f32) {
+        let k = self.dpi;
+        ((190.0 * k).min(self.size.0 / 2.0 - 8.0 * k), (BTN_M + BTN_H + 6.0) * k, 24.0 * k)
+    }
+
+    /// Alle Zeilen zur gezeigten Datei. Was zu einer anderen Datei gehoert, bleibt weg.
+    fn info_lines(&self) -> Vec<info::Line> {
+        let mut v = vec![];
+        let ours = self.vsurf.is_some() || self.shown.as_ref().is_some_and(|s| s.path == self.path);
+        if let Some((w, h, _, video)) = self.content().filter(|_| ours) {
+            v.push(info::pixels(w, h, video));
+        }
+        if let Some(i) = self.info.as_ref().filter(|i| i.path == self.path) {
+            v.extend(i.lines.iter().cloned());
+        }
+        v
+    }
+
+    unsafe fn draw_info(&self, d: &ID2D1DeviceContext, a: f32) -> Result<()> {
+        let k = self.dpi;
+        let lines = self.info_lines();
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let ((half, top, row), cx) = (self.info_box(), self.size.0 / 2.0);
+        let pad = 10.0 * k;
+        let rect = D2D_RECT_F { left: cx - half, top, right: cx + half, bottom: top + 2.0 * pad + lines.len() as f32 * row };
+        let b = &self.gfx.brush;
+        b.SetColor(&rgba(0.08, 0.08, 0.08, 0.82 * a));
+        d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: 10.0 * k, radiusY: 10.0 * k }, b);
+        let dots = self.gfx.dwrite.CreateEllipsisTrimmingSign(&self.gfx.text)?;
+        let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
+        for (i, (label, value)) in lines.iter().enumerate() {
+            let y = top + pad + i as f32 * row;
+            let x = cx - half + 18.0 * k;
+            let split = 110.0 * k;
+            for (t, x, w, o) in [(*label, x, split, 0.6), (value.as_str(), x + split, 2.0 * half - 36.0 * k - split, 1.0)] {
+                let u: Vec<u16> = t.encode_utf16().collect();
+                let l = self.gfx.dwrite.CreateTextLayout(&u, &self.gfx.text, w.max(1.0), row)?;
+                l.SetFontSize(13.0 * k, DWRITE_TEXT_RANGE { startPosition: 0, length: u.len() as u32 })?;
+                l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+                l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                l.SetTrimming(&trim, &dots)?;
+                b.SetColor(&rgba(1.0, 1.0, 1.0, o * a));
+                d.DrawTextLayout(Vector2 { x, y }, &l, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
+        Ok(())
+    }
+
+    /// Steht die Maus oben in der Mitte, bleibt der Name stehen und die Angaben klappen auf.
+    fn title_hover(&mut self) {
+        let k = self.dpi;
+        let (x, y) = ((self.mouse.0 as f32 - self.size.0 / 2.0).abs(), self.mouse.1 as f32);
+        let busy = self.panel.is_some() || self.drag != Drag::None || self.auto.is_some() || self.rail.strip.hover;
+        let (half, top, row) = self.info_box();
+        // Der Weg von den Zeilen zurueck zum Namen darf nicht dazwischen abreissen.
+        let on_info = self.title.open > 0.5 && x < half && y < top + 20.0 * k + self.info_lines().len() as f32 * row;
+        let on_name = x < self.title.half.max(100.0 * k) && y < (BTN_M + BTN_H + 4.0) * k;
+        let inside = self.mouse.0 >= 0 && y >= 0.0 && !self.near_buttons() && (on_name || on_info);
+        self.title.hover = self.title.on && inside && !busy && !self.cursor_hidden && !self.failed;
+    }
+
+    /// Fordert die Angaben an, sobald sie gebraucht werden. Es laeuft hoechstens eine Anfrage.
+    fn update_info(&mut self) {
+        if self.title.hover && !self.info_busy && self.info.as_ref().is_none_or(|i| i.path != self.path) {
+            self.info_busy = true;
+            let hwnd = self.hwnd.0 as usize;
+            info::load(self.path.clone(), move |i| unsafe {
+                let p = Box::into_raw(Box::new(i));
+                if PostMessageW(Some(HWND(hwnd as _)), WM_INFO, WPARAM(0), LPARAM(p as isize)).is_err() {
+                    drop(Box::from_raw(p));
+                }
+            });
+        }
+    }
+
+    fn info_found(&mut self, i: info::Info) {
+        self.info_busy = false;
+        self.info = Some(i);
+        self.dirty = true;
     }
 
     unsafe fn label(&self, d: &ID2D1DeviceContext, text: &str, cy: f32) -> Result<()> {
@@ -1562,6 +1656,7 @@ impl App {
         let near = self.mouse.1 as f32 > self.size.1 - self.strip_h() && !self.cursor_hidden;
         self.strip.set_hover(near);
         self.rail_hover();
+        self.title_hover();
         let on = self.kind == Kind::Video && (near || matches!(self.drag, Drag::Seek | Drag::Volume));
         if on != self.bar {
             self.bar = on;
@@ -1867,7 +1962,7 @@ impl App {
             self.drag = Drag::Button(i);
         } else if self.panel.is_some() {
             self.panel_click(x, y);
-        } else if self.rail_click(x, y) {
+        } else if self.rail_click(x, y, double) {
             // schon erledigt
         } else if self.volume_down(x, y) {
             // schon erledigt
@@ -1959,11 +2054,12 @@ impl App {
         if self.step_buttons() {
             need(Duration::ZERO);
         }
-        let shown = self.title.alpha;
+        let shown = (self.title.alpha, self.title.open);
+        self.update_info();
         if let Some(d) = self.title.step() {
             need(d);
         }
-        self.dirty |= shown != self.title.alpha;
+        self.dirty |= shown != (self.title.alpha, self.title.open);
         if let Some(d) = self.update_rail() {
             need(d);
         }
@@ -1997,7 +2093,7 @@ impl App {
         // Ruht die Maus auf Zeitleiste oder Regler, bleiben beide stehen.
         let on_controls = self.bar && self.mouse.1 as f32 > self.size.1 - 28.0 * self.dpi;
         let on_button = self.button_at(self.mouse.0, self.mouse.1).is_some();
-        if !self.modal && !self.cursor_hidden && self.drag == Drag::None && self.auto.is_none() && !on_controls && !on_button && !self.rail.strip.hover && self.panel.is_none() {
+        if !self.modal && !self.cursor_hidden && self.drag == Drag::None && self.auto.is_none() && !on_controls && !on_button && !self.rail.strip.hover && !self.title.hover && self.panel.is_none() {
             let left = CURSOR_HIDE.saturating_sub(self.mouse_at.elapsed());
             if left.is_zero() {
                 self.cursor_hidden = true;
@@ -2052,13 +2148,18 @@ struct Title {
     alpha: f32,
     at: Option<Instant>,
     last: Instant,
+    /// Maus auf dem Namen? `open` blendet dann die Angaben ein.
+    hover: bool,
+    open: f32,
+    /// Halbe Breite des Namens beim letzten Zeichnen.
+    half: f32,
 }
 
 impl Title {
     const STAY: Duration = Duration::from_millis(1800);
 
     fn new(on: bool) -> Self {
-        Title { on, alpha: 0.0, at: None, last: Instant::now() }
+        Title { on, alpha: 0.0, at: None, last: Instant::now(), hover: false, open: 0.0, half: 0.0 }
     }
 
     fn show(&mut self) {
@@ -2070,16 +2171,23 @@ impl Title {
         let dt = self.last.elapsed().as_secs_f32().min(0.034);
         self.last = Instant::now();
         let left = self.at.filter(|_| self.on).map_or(Duration::ZERO, |t| Self::STAY.saturating_sub(t.elapsed()));
-        let goal = if left.is_zero() { 0.0 } else { 1.0 };
+        let slow = !animations();
+        let open = if self.hover { 1.0 } else { 0.0 };
+        let folding = self.open != open;
+        if folding {
+            let d = dt / 0.12;
+            self.open = if slow { open } else { (self.open + (open - self.open).clamp(-d, d)).clamp(0.0, 1.0) };
+        }
+        let goal = if left.is_zero() && !self.hover { 0.0 } else { 1.0 };
         if self.alpha != goal {
             self.alpha = match goal > self.alpha {
-                _ if !animations() => goal,
+                _ if slow => goal,
                 true => (self.alpha + dt / 0.12).min(1.0),
                 false => (self.alpha - dt / 0.35).max(0.0),
             };
             return Some(Duration::ZERO);
         }
-        (!left.is_zero()).then_some(left)
+        if folding { Some(Duration::ZERO) } else { (!left.is_zero()).then_some(left) }
     }
 }
 
@@ -2391,6 +2499,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         WM_RBUTTONUP => {
             if app.panel.is_some() {
                 app.panel_clear(xy(l).0, xy(l).1);
+            } else if app.rail.strip.hover {
+                app.rail_go_up();
             } else {
                 app.stop_strip();
                 post(hwnd, WM_MENU);
@@ -2417,11 +2527,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         WM_MOUSELEAVE => {
             app.tracking = false;
             app.mouse = (-1, -1);
+            app.rail_leave();
             app.update_bar();
         }
         WM_COPIED => app.toast(if w.0 != 0 { tr("Bild kopiert").into() } else { tr("Kopieren fehlgeschlagen").into() }),
         WM_ACTIVATEAPP => app.check_file(w.0 != 0),
         WM_THUMB => app.dirty |= app.strip.alpha > 0.0 || app.rail.strip.alpha > 0.0,
+        WM_INFO => app.info_found(*Box::from_raw(l.0 as *mut info::Info)),
         WM_FOLDERS => app.rail_found(*Box::from_raw(l.0 as *mut folders::Found)),
         WM_MOUSEMOVE => app.mouse_move(xy(l).0, xy(l).1),
         WM_KEYDOWN => {
@@ -2656,6 +2768,8 @@ fn run() -> Result<()> {
             thumb_range: 0..0,
             left: None,
             opening: None,
+            info: None,
+            info_busy: false,
             title: Title::new(shell::get_setting(w!("ShowName"), 1) != 0),
             rail: folders::Rail::new(folders::Side::from(shell::get_setting(w!("FolderBar"), 1))),
             list,

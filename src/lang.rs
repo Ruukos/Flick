@@ -71,6 +71,19 @@ const TABLE: &[(&str, &str)] = &[
     ("Ordnerleiste", "Folder bar"),
     ("Links", "Left"),
     ("Rechts", "Right"),
+    ("Auflösung", "Resolution"),
+    ("Dateigröße", "File size"),
+    ("Aufgenommen", "Taken"),
+    ("Erstellt", "Created"),
+    ("Geändert", "Modified"),
+    ("Länge", "Length"),
+    ("Bildrate", "Frame rate"),
+    ("Codec", "Codec"),
+    ("Bitrate", "Bit rate"),
+    ("Kamera", "Camera"),
+    ("Objektiv", "Lens"),
+    ("Belichtung", "Exposure"),
+    ("Keine Unterordner", "No subfolders"),
     ("1 Datei", "1 file"),
     ("Dateien", "files"),
     ("1 Ordner", "1 folder"),
@@ -154,6 +167,7 @@ mod tests {
             include_str!("dates.rs"),
             include_str!("clip.rs"),
             include_str!("folders.rs"),
+            include_str!("info.rs"),
         ];
         let mut n = 0;
         for s in src {
