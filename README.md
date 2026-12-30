@@ -85,3 +85,7 @@ On Windows, `cargo build --release` is enough. The release zip is `flick.exe` pl
 ## License
 
 [MIT](LICENSE). Third-party notices are in [THIRD-PARTY.txt](THIRD-PARTY.txt).
+
+## If something goes wrong
+
+If Flick crashes or freezes for more than five seconds, it writes `%LOCALAPPDATA%\Flick\crash.txt`. The file stays on your PC. It lists where the program was and the last file and folder names it opened.

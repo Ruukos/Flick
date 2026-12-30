@@ -39,6 +39,7 @@ pub fn folder() -> Option<PathBuf> {
 
 /// Loescht nur die eigenen Dateien und danach die Ordner, falls sie leer sind.
 pub fn remove() {
+    crate::crash::remove();
     let Some(dir) = folder() else { return };
     for f in ["new.dat", "new.idx", "old.dat", "old.idx"] {
         let _ = fs::remove_file(dir.join(f));

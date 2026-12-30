@@ -3,6 +3,7 @@
 mod backdrop;
 mod cache;
 mod clip;
+mod crash;
 mod dates;
 mod decode;
 mod disk;
@@ -89,9 +90,11 @@ pub fn log(msg: impl FnOnce() -> String) {
     let f = LOG.get_or_init(|| {
         std::env::var_os("FLICK_LOG").and_then(|p| std::fs::File::create(p).ok()).map(std::sync::Mutex::new)
     });
+    let t = START.get().map(|s| s.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
+    let line = format!("{t:9.1} ms  {}", msg());
+    crash::note(&line);
     if let Some(f) = f {
-        let t = START.get().map(|s| s.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
-        let _ = writeln!(f.lock().unwrap(), "{t:9.1} ms  {}", msg());
+        let _ = writeln!(f.lock().unwrap(), "{line}");
     }
 }
 
@@ -2028,12 +2031,16 @@ impl App {
 
     /// Erledigt Zeitgesteuertes und liefert, wann es weitergeht.
     fn pump(&mut self) -> Option<Duration> {
+        crash::alive();
         let now = Instant::now();
         let mut wait: Option<Duration> = None;
         let mut need = |d: Duration| wait = Some(wait.map_or(d, |w| w.min(d)));
 
         if let Some(t) = self.open_video_at {
-            if now >= t {
+            if now >= t && video::closing() && now - t < Duration::from_secs(2) {
+                // Erst das alte Video ganz beenden: beide teilen sich die GPU.
+                need(Duration::from_millis(4));
+            } else if now >= t {
                 self.start_video();
             } else {
                 need(t - now);
@@ -2803,6 +2810,7 @@ fn run() -> Result<()> {
 
         let timer = CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)
             .or_else(|_| CreateWaitableTimerExW(None, None, 0, TIMER_ALL_ACCESS.0))?;
+        crash::watch();
         let mut visible = false;
         let mut msg = MSG::default();
         loop {
@@ -2810,11 +2818,13 @@ fn run() -> Result<()> {
                 if msg.message == WM_QUIT {
                     return Ok(());
                 }
+                crash::alive();
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
             // Auf das erste Bild kurz warten, damit kein leeres schwarzes Fenster aufblitzt.
             if IsIconic(hwnd).as_bool() {
+                crash::resting();
                 MsgWaitForMultipleObjectsEx(None, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 continue;
             }
@@ -2860,6 +2870,7 @@ fn run() -> Result<()> {
             }
             let handles = [timer];
             let hs: &[HANDLE] = if wait.is_some() { &handles } else { &[] };
+            crash::resting();
             MsgWaitForMultipleObjectsEx(Some(hs), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
     }
@@ -2867,7 +2878,11 @@ fn run() -> Result<()> {
 
 fn main() {
     let _ = START.set(Instant::now());
-    std::panic::set_hook(Box::new(|i| log(|| format!("PANIC {i}"))));
+    std::panic::set_hook(Box::new(|i| {
+        log(|| format!("PANIC {i}"));
+        crash::write(&i.to_string());
+    }));
+    crash::install();
     let r = run();
     clip::finish();
     if let Err(e) = r {

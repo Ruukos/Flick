@@ -1,6 +1,7 @@
 //! Videowiedergabe mit der in Windows eingebauten, hardwarebeschleunigten Media Engine.
 use crate::decode::{ensure_mf, wide};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -23,6 +24,13 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
         }
         Ok(())
     }
+}
+
+static CLOSING: AtomicUsize = AtomicUsize::new(0);
+
+/// Wird gerade noch ein altes Video beendet?
+pub fn closing() -> bool {
+    CLOSING.load(Ordering::SeqCst) > 0
 }
 
 pub struct Video {
@@ -99,16 +107,23 @@ impl Video {
 
 impl Drop for Video {
     fn drop(&mut self) {
-        unsafe {
-            let _ = self.engine.Pause();
-            let _ = self.engine.SetMuted(true);
-        }
-        // Shutdown kann blockieren und darf das Scrollen nicht aufhalten.
+        // Jeder dieser Aufrufe kann blockieren, besonders kurz nach dem Spulen. Deshalb keiner davon hier.
         let e = SendEngine(self.engine.clone());
+        CLOSING.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || unsafe {
             let e = e;
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = e.0.SetMuted(true);
+            let _ = e.0.Pause();
+            // Nicht mitten im Sprung abbrechen.
+            let t = std::time::Instant::now();
+            while e.0.IsSeeking().as_bool() && t.elapsed().as_millis() < 500 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             let _ = e.0.Shutdown();
+            drop(e);
+            crate::log(|| format!("Video beendet in {:?}", t.elapsed()));
+            CLOSING.fetch_sub(1, Ordering::SeqCst);
         });
     }
 }
