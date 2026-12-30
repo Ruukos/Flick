@@ -77,7 +77,7 @@ const SETTLE: Duration = Duration::from_millis(120);
 const FADE_IN: f32 = 0.15;
 const FADE_OUT: f32 = 0.11;
 /// So lange bleibt das Fenster beim Start hoechstens unsichtbar, damit es zusammen mit dem Inhalt einblendet.
-/// Die Videowiedergabe braucht laenger zum Anlaufen als ein Foto zum Dekodieren.
+/// Videowiedergabe und HDR-Bilder brauchen laenger zum Anlaufen als ein Foto zum Dekodieren.
 const WAIT_IMAGE: Duration = Duration::from_millis(400);
 const WAIT_VIDEO: Duration = Duration::from_millis(900);
 const CURSOR_HIDE: Duration = Duration::from_millis(1200);
@@ -2930,7 +2930,7 @@ fn run() -> Result<()> {
             let a = &mut *app;
             let mut wait = a.pump();
             let have = a.shown.is_some() || a.vsurf.is_some() || a.failed;
-            let late = START.get().is_some_and(|s| s.elapsed() > if a.kind == Kind::Video { WAIT_VIDEO } else { WAIT_IMAGE });
+            let late = START.get().is_some_and(|s| s.elapsed() > if a.kind == Kind::Video || hdr::likely(&a.path) { WAIT_VIDEO } else { WAIT_IMAGE });
             if !visible && !have && !late {
                 // Die Zeit bis zum ersten Bild nutzen, damit es sofort in HDR kommt.
                 if a.hdr_folder && a.hdr.is_none() && a.hdr_check.as_ref().is_none_or(|t| t.is_finished()) {

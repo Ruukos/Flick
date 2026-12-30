@@ -76,6 +76,54 @@ pub fn wide(p: &Path) -> Vec<u16> {
     p.as_os_str().encode_wide().chain(Some(0)).collect()
 }
 
+/// Zeilen je Band sollen auf Kachelgrenzen liegen. 256 ist die Vorgabe von Windows.
+const TILE: usize = 256;
+
+/// Entpackt ein HDR-Bild in voller Groesse. In Kacheln gespeicherte Bilder (Vorgabe von Windows) uebernehmen mehrere
+/// Threads, jeder mit eigenem Decoder.
+unsafe fn jxr_whole(path: &Path, src: &IWICBitmapSource, l: hdr::Layout, size: (u32, u32), target: (u32, u32)) -> Result<Vec<u8>> {
+    let (w, h) = (size.0, size.1 as usize);
+    let stride = w * l.bytes() as u32;
+    let mut buf = vec![0u8; stride as usize * h];
+    let tiles = h.div_ceil(TILE);
+    let n = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).min(tiles);
+    // Vorschaubilder sollen dem grossen Bild keine Rechenzeit wegnehmen.
+    if n > 1 && target.0 * 3 >= w && hdr::tiled(path) {
+        let rows = tiles.div_ceil(n) * TILE;
+        let ok = std::thread::scope(|s| {
+            let all: Vec<_> = (buf.chunks_mut(rows * stride as usize).enumerate())
+                .map(|(i, part)| s.spawn(move || jxr_band(path, size, l, i * rows, stride, part)))
+                .collect();
+            all.into_iter().fold(true, |ok, t| t.join().is_ok_and(|r| r.is_ok()) && ok)
+        });
+        if ok {
+            crate::log(|| format!("JXR: {} Baender", h.div_ceil(rows)));
+            return Ok(buf);
+        }
+    }
+    src.CopyPixels(std::ptr::null(), stride, &mut buf)?;
+    Ok(buf)
+}
+
+unsafe fn jxr_band(path: &Path, size: (u32, u32), l: hdr::Layout, y: usize, stride: u32, out: &mut [u8]) -> Result<()> {
+    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    let r = (|| {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let wp = wide(path);
+        let f = wic.CreateDecoderFromFilename(PCWSTR(wp.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
+        let (mut w, mut h) = (0, 0);
+        f.GetSize(&mut w, &mut h)?;
+        // Die Datei koennte inzwischen ersetzt worden sein.
+        if (w, h) != size || hdr::Layout::of(&f.GetPixelFormat()?) != Some(l) {
+            return Err(E_FAIL.into());
+        }
+        let rc = WICRect { X: 0, Y: y as i32, Width: w as i32, Height: (out.len() / stride as usize) as i32 };
+        f.CopyPixels(&rc, stride, out)
+    })();
+    CoUninitialize();
+    r
+}
+
 /// Skalierung, mit der w x h in den Bildschirm passt (nie groesser als 1).
 fn fit_down(w: u32, h: u32, orient: u8, screen: (u32, u32)) -> (u32, u32) {
     let (sw, sh) = if swapped(orient) { (screen.1, screen.0) } else { screen };
@@ -96,7 +144,10 @@ impl Decoder {
     }
 
     pub fn load(&self, path: &Path, kind: Kind, screen: (u32, u32), full: bool) -> Result<Picture> {
-        let r = self.pixels(path, kind, screen, full)?;
+        self.picture(self.pixels(path, kind, screen, full)?)
+    }
+
+    fn picture(&self, r: Raw) -> Result<Picture> {
         let tex = self.upload(&r.px, r.w, r.h)?;
         let hdr = match &r.hdr {
             Some(h) => {
@@ -244,10 +295,13 @@ impl Decoder {
             // HDR: Windows wuerde alles ueber Weiss abschneiden.
             if container == GUID_ContainerFormatWmp {
                 if let Some(l) = hdr::Layout::of(&frame.GetPixelFormat()?) {
-                    let stride = w * l.bytes() as u32;
-                    let mut buf = vec![0u8; stride as usize * h as usize];
                     let t = std::time::Instant::now();
-                    src.CopyPixels(std::ptr::null(), stride, &mut buf)?;
+                    // Kleiner als die Haelfte entpackt der Decoder um ein Vielfaches schneller.
+                    let small = if target.0 * 2 < w && target.1 * 2 < h { self.jxr_scaled(&frame, l, target) } else { None };
+                    let (buf, w, h) = match small {
+                        Some(s) => s,
+                        None => (jxr_whole(path, &src, l, (w, h), target)?, w, h),
+                    };
                     let t1 = t.elapsed();
                     let hdr = hdr::read(&buf, l, (w, h), target);
                     drop(buf);
@@ -286,6 +340,53 @@ impl Decoder {
             conv.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
             Ok(Raw { px, w, h, full_w, full_h, orient, frames: vec![], hdr: None })
         }
+    }
+
+    /// Entpackt ein HDR-Bild verkleinert, mindestens so gross wie `want`. Es kommt wie das ganze Bild in linearen Werten.
+    unsafe fn jxr_scaled(&self, frame: &IWICBitmapFrameDecode, l: hdr::Layout, want: (u32, u32)) -> Option<(Vec<u8>, u32, u32)> {
+        let tr: IWICBitmapSourceTransform = frame.cast().ok()?;
+        let (mut full_w, mut full_h) = (0, 0);
+        frame.GetSize(&mut full_w, &mut full_h).ok()?;
+        let (mut w, mut h) = want;
+        tr.GetClosestSize(&mut w, &mut h).ok()?;
+        if w < want.0 || h < want.1 || w >= full_w || h >= full_h {
+            return None;
+        }
+        let mut fmt = frame.GetPixelFormat().ok()?;
+        tr.GetClosestPixelFormat(&mut fmt).ok()?;
+        if hdr::Layout::of(&fmt) != Some(l) {
+            return None;
+        }
+        let stride = w * l.bytes() as u32;
+        let mut buf = vec![0u8; stride as usize * h as usize];
+        tr.CopyPixels(std::ptr::null(), w, h, &fmt, WICBitmapTransformRotate0, stride, &mut buf).ok()?;
+        Some((buf, w, h))
+    }
+
+    /// Schnelle, unscharfe Fassung eines grossen HDR-Bilds, bis das richtige entpackt ist.
+    pub fn quick(&self, path: &Path) -> Option<Picture> {
+        // In Kacheln gespeicherte Bilder sind selbst schnell genug.
+        if !hdr::likely(path) || hdr::tiled(path) {
+            return None;
+        }
+        let t = std::time::Instant::now();
+        let raw = unsafe {
+            let wp = wide(path);
+            let dec = self.wic.CreateDecoderFromFilename(PCWSTR(wp.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+            let frame = dec.GetFrame(0).ok()?;
+            let l = hdr::Layout::of(&frame.GetPixelFormat().ok()?)?;
+            let (mut full_w, mut full_h) = (0, 0);
+            frame.GetSize(&mut full_w, &mut full_h).ok()?;
+            if full_w < 1600 || full_h < 800 {
+                return None;
+            }
+            let (buf, w, h) = self.jxr_scaled(&frame, l, (full_w / 4, full_h / 4))?;
+            let hdr = hdr::read(&buf, l, (w, h), (w, h));
+            Raw { px: hdr::to_sdr(&hdr, w), w, h, full_w, full_h, orient: orientation(&frame), frames: vec![], hdr: Some(hdr) }
+        };
+        let p = self.picture(raw).ok()?;
+        crate::log(|| format!("JXR: Schnellfassung {}x{} in {:?}", p.w, p.h, t.elapsed()));
+        Some(p)
     }
 
     unsafe fn jpeg_scaled(&self, frame: &IWICBitmapFrameDecode, target: (u32, u32)) -> Option<IWICBitmapSource> {

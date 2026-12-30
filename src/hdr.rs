@@ -233,6 +233,20 @@ pub fn likely(p: &std::path::Path) -> bool {
     p.extension().is_some_and(|e| ["jxr", "wdp", "hdp"].iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
+/// Ist das JPEG-XR-Bild in Kacheln gespeichert, laesst es sich also auf mehrere Threads verteilen?
+pub fn tiled(p: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut d = vec![];
+    let ok = std::fs::File::open(p).and_then(|f| f.take(64 << 10).read_to_end(&mut d)).is_ok();
+    ok && tiling_flag(&d)
+}
+
+/// Kopf des Bilddatenstroms: Kennung, Version, dann Merkmale mit "gekachelt" im obersten Bit.
+fn tiling_flag(d: &[u8]) -> bool {
+    let sig = b"WMPHOTO\0";
+    d.windows(sig.len()).position(|w| w == sig).and_then(|i| d.get(i + 9)).is_some_and(|b| b & 0x80 != 0)
+}
+
 /// Laeuft der Monitor gerade im HDR-Modus?
 pub fn monitor_on(m: HMONITOR) -> bool {
     let find = || unsafe {
@@ -433,6 +447,13 @@ impl Layer {
 mod tests {
     use super::*;
     use windows::Win32::Foundation::HMODULE;
+
+    #[test]
+    fn kacheln_erkennen() {
+        assert!(tiling_flag(b"II\xbc\x01..WMPHOTO\0\x11\xc5\xc0"));
+        assert!(!tiling_flag(b"II\xbc\x01..WMPHOTO\0\x11\x45\xc0"));
+        assert!(!tiling_flag(b"WMPHOTO\0\x11") && !tiling_flag(b""));
+    }
 
     #[test]
     fn halbe_gleitkommazahlen() {

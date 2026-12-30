@@ -169,9 +169,16 @@ impl Cache {
                 st = self.cv.wait(st).unwrap();
                 continue;
             };
+            let current = st.list.get(st.cur).is_some_and(|c| c.path == item.path);
             drop(st);
             let full = job == Job::Full;
             let t = std::time::Instant::now();
+            if current && job == Job::Screen {
+                if let Some(p) = dec.quick(&item.path) {
+                    self.st.lock().unwrap().slots.insert(item.path.clone(), Slot::Ready(Arc::new(p)));
+                    self.ready(&item.path);
+                }
+            }
             let r = dec.load(&item.path, item.kind, self.screen, full);
             crate::log(|| {
                 let name = item.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -187,6 +194,8 @@ impl Cache {
                 Job::Screen => {}
             }
             match r {
+                // Hinter der Schnellfassung kann inzwischen schon die volle Aufloesung fertig geworden sein.
+                Ok(p) if !full && matches!(st.slots.get(&item.path), Some(Slot::Ready(old)) if old.w > p.w) => {}
                 Ok(p) => {
                     st.slots.insert(item.path.clone(), Slot::Ready(Arc::new(p)));
                 }
@@ -195,11 +204,19 @@ impl Cache {
                 }
                 Err(_) => {}
             }
-            if st.list.get(st.cur).is_some_and(|c| c.path == item.path) {
-                if let Some(&h) = self.hwnd.get() {
-                    unsafe {
-                        let _ = PostMessageW(Some(HWND(h as _)), crate::WM_READY, WPARAM(0), LPARAM(0));
-                    }
+            drop(st);
+            self.ready(&item.path);
+            st = self.st.lock().unwrap();
+        }
+    }
+
+    /// Meldet dem Fenster, dass das aktuelle Bild da ist.
+    fn ready(&self, path: &std::path::Path) {
+        let st = self.st.lock().unwrap();
+        if st.list.get(st.cur).is_some_and(|c| c.path == path) {
+            if let Some(&h) = self.hwnd.get() {
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(h as _)), crate::WM_READY, WPARAM(0), LPARAM(0));
                 }
             }
         }
