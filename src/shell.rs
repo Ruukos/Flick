@@ -124,6 +124,26 @@ pub fn sort(items: &mut Vec<Item>, key: SortKey, desc: bool) {
     items.extend(v.into_iter().map(|x| x.1));
 }
 
+/// Wie im Explorer: Bild2 vor Bild10.
+pub fn sort_paths(v: &mut [PathBuf]) {
+    v.sort_by_cached_key(|p| Natural(wide(Path::new(p.file_name().unwrap_or(p.as_os_str())))));
+}
+
+#[derive(PartialEq, Eq)]
+struct Natural(Vec<u16>);
+
+impl Ord for Natural {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        unsafe { StrCmpLogicalW(PCWSTR(self.0.as_ptr()), PCWSTR(o.0.as_ptr())) }.cmp(&0)
+    }
+}
+
+impl PartialOrd for Natural {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
 /// Liest die sichtbare Reihenfolge aus dem Explorer-Fenster, aus dem geoeffnet wurde.
 /// So gelten auch dort Sortierung nach Datum, Filter und Suchergebnisse.
 pub fn explorer_items(origin: usize, file: &Path) -> Option<Vec<Item>> {

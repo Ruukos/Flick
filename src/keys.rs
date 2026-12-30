@@ -25,6 +25,9 @@ pub enum Action {
     Prev,
     First,
     Last,
+    NextFolder,
+    PrevFolder,
+    FolderSide,
     Forward,
     Back,
     Louder,
@@ -55,7 +58,7 @@ const fn k(v: VIRTUAL_KEY) -> Input {
 }
 
 use Action::*;
-pub const ACTIONS: [Def; 19] = [
+pub const ACTIONS: [Def; 22] = [
     def(WheelBrowse, "Blättern", "WheelBrowse", WHEEL, 0),
     def(WheelVolume, "Lautstärke", "WheelVolume", SHIFT | WHEEL, 0),
     def(WheelZoom, "Zoom", "WheelZoom", CTRL | WHEEL, 0),
@@ -64,6 +67,9 @@ pub const ACTIONS: [Def; 19] = [
     def(Prev, "Vorherige Datei", "Prev", k(VK_LEFT), k(VK_A)),
     def(First, "Erste Datei", "First", k(VK_HOME), 0),
     def(Last, "Letzte Datei", "Last", k(VK_END), 0),
+    def(NextFolder, "Nächster Ordner", "NextFolder", k(VK_NEXT), 0),
+    def(PrevFolder, "Vorheriger Ordner", "PrevFolder", k(VK_PRIOR), 0),
+    def(FolderSide, "Ordnerleiste umschalten", "FolderSide", k(VK_O), 0),
     def(Forward, "Vorspulen", "Forward", k(VK_UP), k(VK_W)),
     def(Back, "Zurückspulen", "Back", k(VK_DOWN), k(VK_S)),
     def(Louder, "Lauter", "Louder", SHIFT | k(VK_UP), 0),
@@ -105,6 +111,9 @@ impl Bindings {
         if v < 3 {
             b.upgrade_seek();
         }
+        if v < 4 {
+            b.yield_to_own(&[NextFolder, PrevFolder, FolderSide]);
+        }
         b
     }
 
@@ -137,8 +146,13 @@ impl Bindings {
                 }
             }
         }
-        // Schon anders vergeben: die eigene Belegung geht vor.
-        for a in [WheelSeek, Forward, Back] {
+        self.yield_to_own(&[WheelSeek, Forward, Back]);
+    }
+
+    /// Neue Funktionen nehmen keine Taste weg, die schon anders vergeben ist.
+    fn yield_to_own(&mut self, new: &[Action]) {
+        let row = |a: Action| ACTIONS.iter().position(|d| d.action == a).unwrap_or(0);
+        for &a in new {
             for s in 0..2 {
                 let x = self.0[row(a)][s];
                 if self.0.iter().flatten().filter(|&&y| y == x).count() > 1 {
@@ -149,7 +163,7 @@ impl Bindings {
     }
 
     pub fn save(&self) {
-        set_setting(VERSION, 3);
+        set_setting(VERSION, 4);
         for (i, d) in ACTIONS.iter().enumerate() {
             for s in 0..2 {
                 set_setting(PCWSTR(name(d, s).as_ptr()), self.0[i][s]);
@@ -286,13 +300,13 @@ mod tests {
     #[test]
     fn neue_belegung_nimmt_sie_der_alten_weg() {
         let mut b = Bindings::default();
-        assert_eq!(b.assign(13, 1, k(VK_M)), Some("Ton aus"));
+        assert_eq!(b.assign(16, 1, k(VK_M)), Some("Ton aus"));
         assert_eq!(b.find(k(VK_M)), Some(Pause));
         assert_eq!(b.hint(Mute), text(SHIFT | MIDDLE));
         // In derselben Zeile verschieben ist kein Konflikt.
-        assert_eq!(b.assign(13, 0, k(VK_M)), None);
-        assert_eq!(b.0[13], [k(VK_M), 0]);
-        assert_eq!(b.assign(13, 0, 0), None);
+        assert_eq!(b.assign(16, 0, k(VK_M)), None);
+        assert_eq!(b.0[16], [k(VK_M), 0]);
+        assert_eq!(b.assign(16, 0, 0), None);
         assert_eq!(b.find(k(VK_M)), None);
     }
 
@@ -303,6 +317,7 @@ mod tests {
         b.0[row(Next)][1] = k(VK_NEXT);
         b.0[row(Prev)][1] = k(VK_PRIOR);
         b.upgrade();
+        b.yield_to_own(&[NextFolder, PrevFolder, FolderSide]);
         assert_eq!(b, Bindings::default());
         // Eigene Tasten bleiben, eine schon vergebene D-Taste wird nicht weggenommen.
         b.0[row(Next)][1] = k(VK_NEXT);

@@ -6,6 +6,7 @@ mod clip;
 mod dates;
 mod decode;
 mod disk;
+mod folders;
 mod keys;
 mod lang;
 mod panel;
@@ -59,6 +60,8 @@ const WM_MENU: u32 = WM_APP + 6;
 const WM_DONE: u32 = WM_APP + 7;
 /// Bild kopieren ist fertig, wparam = Erfolg.
 pub const WM_COPIED: u32 = WM_APP + 8;
+/// Ordner fuer die linke Leiste sind gelesen.
+pub const WM_FOLDERS: u32 = WM_APP + 9;
 /// Haelt Video und Animationen am Laufen, waehrend Windows das Fenster verschiebt oder ein Menue zeigt.
 const TICK: usize = 1;
 /// Beendet auch dann, wenn beim Ausblenden nicht mehr gezeichnet wird (z. B. minimiert).
@@ -191,6 +194,10 @@ struct App {
     left: Option<Item>,
     cur: usize,
     list_gen: usize,
+    /// Diese Liste gehoert zu einem anderen Ordner und wird von vorn gezeigt.
+    opening: Option<usize>,
+    rail: folders::Rail,
+    title: Title,
     origin: usize,
     sort: SortKey,
     desc: bool,
@@ -386,6 +393,27 @@ impl App {
         self.enter();
     }
 
+    /// Oeffnet einen anderen Ordner. Das alte Bild bleibt stehen, bis die Liste da ist.
+    fn open_folder(&mut self, dir: PathBuf) {
+        log(|| format!("oeffne Ordner {}", dir.display()));
+        self.list_gen += 1;
+        self.opening = Some(self.list_gen);
+        load_list(self.hwnd.0 as usize, self.list_gen, dir, None, self.sort, self.desc, self.origin);
+    }
+
+    fn set_folder(&mut self, list: Vec<Item>) {
+        let Some(first) = list.first() else { return };
+        self.stop_strip();
+        self.path = first.path.clone();
+        self.kind = first.kind;
+        let mut st = self.cache.st.lock().unwrap();
+        st.dir = 1;
+        st.want_full = None;
+        drop(st);
+        self.set_list(list);
+        self.enter();
+    }
+
     fn set_list(&mut self, list: Vec<Item>) {
         // Seit dem Anfordern kann schon gescrollt worden sein: an der aktuellen Datei ausrichten.
         let Some(i) = list.iter().position(|i| i.path == self.path) else { return };
@@ -443,7 +471,8 @@ impl App {
 
     fn reload_list(&mut self) {
         self.list_gen += 1;
-        load_list(self.hwnd.0 as usize, self.list_gen, self.path.clone(), self.sort, self.desc, self.origin);
+        let Some(dir) = self.path.parent().map(|p| p.to_path_buf()) else { return };
+        load_list(self.hwnd.0 as usize, self.list_gen, dir, Some(self.path.clone()), self.sort, self.desc, self.origin);
     }
 
     /// Wechselt zum Eintrag in self.path.
@@ -464,6 +493,7 @@ impl App {
             self.drag = Drag::None;
         }
         self.toast = None;
+        self.title.show();
         self.gen += 1;
         self.open_video_at = (self.kind == Kind::Video).then_some(if fast || scrub { now + SETTLE } else { now });
         // Bildschirm waehrend eines Videos nicht abschalten.
@@ -834,11 +864,15 @@ impl App {
                 let above = if self.strip.alpha > 0.0 { self.strip_h() } else { 30.0 * self.dpi };
                 self.label(&d, t, self.size.1 - above - 24.0 * self.dpi)?;
             }
+            self.draw_rail(&d)?;
             if self.strip.alpha > 0.0 {
                 self.draw_strip(&d);
             }
             if let Some((x, y)) = self.auto {
                 self.draw_anchor(&d, x as f32, y as f32);
+            }
+            if self.title.alpha > 0.0 && !self.failed {
+                self.draw_title(&d)?;
             }
             if self.strip.free() {
                 self.label(&d, &self.scrub_text(), self.size.1 - self.strip_h() - 24.0 * self.dpi)?;
@@ -861,6 +895,7 @@ impl App {
         }
         if !self.first_present {
             self.first_present = true;
+            self.title.show();
             log(|| "erstes Bild auf dem Schirm".into());
         }
         if !self.nav_logged && self.shown.as_ref().is_some_and(|s| s.path == self.path) {
@@ -869,6 +904,29 @@ impl App {
                 log(|| format!("Wechsel sichtbar nach {:.1} ms", t.elapsed().as_secs_f64() * 1000.0));
             }
         }
+        Ok(())
+    }
+
+    /// Dateiname oben in der Mitte, zwischen den Fensterknoepfen und ihrem Gegenueber.
+    unsafe fn draw_title(&self, d: &ID2D1DeviceContext) -> Result<()> {
+        let (k, a) = (self.dpi, self.title.alpha);
+        let name: Vec<u16> = self.path.file_name().unwrap_or_default().to_string_lossy().encode_utf16().collect();
+        let w = (self.size.0 - 2.0 * (3.0 * BTN_W + BTN_M + 34.0) * k).max(60.0 * k);
+        let (t, h) = (BTN_M * k, BTN_H * k);
+        let l = self.gfx.dwrite.CreateTextLayout(&name, &self.gfx.text, w, h)?;
+        l.SetFontSize(14.0 * k, DWRITE_TEXT_RANGE { startPosition: 0, length: name.len() as u32 })?;
+        l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        let dots = self.gfx.dwrite.CreateEllipsisTrimmingSign(&self.gfx.text)?;
+        l.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() }, &dots)?;
+        let mut m = DWRITE_TEXT_METRICS::default();
+        l.GetMetrics(&mut m)?;
+        let (cx, pw) = (self.size.0 / 2.0, m.width.min(w) / 2.0 + 14.0 * k);
+        let rect = D2D_RECT_F { left: cx - pw, top: t, right: cx + pw, bottom: t + h };
+        let b = &self.gfx.brush;
+        b.SetColor(&rgba(0.08, 0.08, 0.08, 0.7 * a));
+        d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: 8.0 * k, radiusY: 8.0 * k }, b);
+        b.SetColor(&rgba(1.0, 1.0, 1.0, a));
+        d.DrawTextLayout(Vector2 { x: cx - w / 2.0, y: t }, &l, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         Ok(())
     }
 
@@ -1503,6 +1561,7 @@ impl App {
     fn update_bar(&mut self) {
         let near = self.mouse.1 as f32 > self.size.1 - self.strip_h() && !self.cursor_hidden;
         self.strip.set_hover(near);
+        self.rail_hover();
         let on = self.kind == Kind::Video && (near || matches!(self.drag, Drag::Seek | Drag::Volume));
         if on != self.bar {
             self.bar = on;
@@ -1511,6 +1570,15 @@ impl App {
     }
 
     fn wheel(&mut self, delta: i32, x: i32, y: i32) {
+        if self.rail.strip.hover && self.panel.is_none() && keys::mods() == 0 {
+            self.wheel = if self.wheel.signum() == delta.signum() { self.wheel + delta } else { delta };
+            let n = self.wheel / 120;
+            self.wheel -= n * 120;
+            if n != 0 {
+                self.rail_step(-n);
+            }
+            return;
+        }
         // Der Zoom folgt auch Teilschritten direkt, alles andere braucht ganze Rasten.
         let input = keys::mods() | keys::WHEEL;
         if self.panel.is_none() && !self.over_volume(x, y) && self.keys.find(input) == Some(Action::WheelZoom) {
@@ -1564,7 +1632,7 @@ impl App {
         // Gedrueckt halten wiederholt nur, wo das sinnvoll ist.
         let repeats = matches!(
             a,
-            Action::Next | Action::Prev | Action::Louder | Action::Quieter | Action::ZoomIn | Action::ZoomOut
+            Action::Next | Action::Prev | Action::NextFolder | Action::PrevFolder | Action::Louder | Action::Quieter | Action::ZoomIn | Action::ZoomOut
         );
         if !held || repeats {
             self.act(a);
@@ -1580,6 +1648,9 @@ impl App {
             Action::Prev => self.navigate(-1),
             Action::First => self.navigate(-1_000_000_000),
             Action::Last => self.navigate(1_000_000_000),
+            Action::NextFolder => self.rail_step(1),
+            Action::PrevFolder => self.rail_step(-1),
+            Action::FolderSide => self.swap_rail_side(),
             Action::Forward => self.seek_by(1),
             Action::Back => self.seek_by(-1),
             Action::Louder => self.change_volume(5),
@@ -1638,6 +1709,9 @@ impl App {
                 self.desc = cmd == CMD_DESC;
                 self.reload_list();
             }
+            c if (CMD_FOLDERS..CMD_FOLDERS + folders::SIDES.len()).contains(&c) => {
+                self.set_rail_side(folders::SIDES[c - CMD_FOLDERS].0);
+            }
             CMD_COPY_FILE => {
                 let ok = clip::copy_file(&self.path);
                 log(|| format!("Datei kopiert: {ok:?}"));
@@ -1647,9 +1721,17 @@ impl App {
                 clip::copy_image(self.cache, self.path.clone(), self.anim.0, self.hwnd.0 as usize);
                 return;
             }
-            CMD_KEYS => {
+            CMD_SETTINGS => {
                 self.open_panel();
                 return;
+            }
+            CMD_KEYS => {
+                self.open_keys();
+                return;
+            }
+            c if c == CMD_NAME || c == CMD_NAME + 1 => {
+                self.title.on = c == CMD_NAME;
+                self.title.show();
             }
             c if (CMD_STEP..CMD_STEP + STEPS.len()).contains(&c) => {
                 self.seek_step = STEPS[c - CMD_STEP];
@@ -1684,6 +1766,8 @@ impl App {
         set(w!("Volume"), self.volume);
         set(w!("Muted"), self.muted as u32);
         set(w!("Repeat"), self.repeat as u32);
+        set(w!("ShowName"), self.title.on as u32);
+        set(w!("FolderBar"), self.rail.side as u32);
         set(w!("SeekStep"), self.seek_step);
         set(w!("Sort"), index(&SORTS, self.sort));
         set(w!("Descending"), self.desc as u32);
@@ -1783,6 +1867,8 @@ impl App {
             self.drag = Drag::Button(i);
         } else if self.panel.is_some() {
             self.panel_click(x, y);
+        } else if self.rail_click(x, y) {
+            // schon erledigt
         } else if self.volume_down(x, y) {
             // schon erledigt
         } else if self.kind == Kind::Video && self.bar && (y as f32 - self.bar_rect().2).abs() < 11.0 * self.dpi {
@@ -1873,6 +1959,14 @@ impl App {
         if self.step_buttons() {
             need(Duration::ZERO);
         }
+        let shown = self.title.alpha;
+        if let Some(d) = self.title.step() {
+            need(d);
+        }
+        self.dirty |= shown != self.title.alpha;
+        if let Some(d) = self.update_rail() {
+            need(d);
+        }
         if self.update_strip() {
             need(Duration::ZERO);
         } else if let Some(d) = self.strip.wait() {
@@ -1903,7 +1997,7 @@ impl App {
         // Ruht die Maus auf Zeitleiste oder Regler, bleiben beide stehen.
         let on_controls = self.bar && self.mouse.1 as f32 > self.size.1 - 28.0 * self.dpi;
         let on_button = self.button_at(self.mouse.0, self.mouse.1).is_some();
-        if !self.modal && !self.cursor_hidden && self.drag == Drag::None && self.auto.is_none() && !on_controls && !on_button && self.panel.is_none() {
+        if !self.modal && !self.cursor_hidden && self.drag == Drag::None && self.auto.is_none() && !on_controls && !on_button && !self.rail.strip.hover && self.panel.is_none() {
             let left = CURSOR_HIDE.saturating_sub(self.mouse_at.elapsed());
             if left.is_zero() {
                 self.cursor_hidden = true;
@@ -1938,6 +2032,9 @@ const CMD_KEYS: usize = 8;
 const CMD_COPY_FILE: usize = 9;
 const CMD_COPY_IMAGE: usize = 10;
 const CMD_OPEN_OTHER: usize = 11;
+const CMD_SETTINGS: usize = 12;
+const CMD_FOLDERS: usize = 20;
+const CMD_NAME: usize = 30;
 const CMD_STEP: usize = 50;
 const CMD_SORT: usize = 100;
 const CMD_BACK: usize = 200;
@@ -1948,6 +2045,43 @@ const CMD_OPEN: usize = 400;
 const STEPS: [u32; 8] = [1, 2, 3, 5, 10, 15, 30, 60];
 /// Bei gehaltener Taste hoechstens so oft weiterspringen.
 const SEEK_REPEAT: Duration = Duration::from_millis(120);
+
+/// Der eingeblendete Dateiname. Beim Durchscrollen bleibt er stehen und wechselt nur den Text.
+struct Title {
+    on: bool,
+    alpha: f32,
+    at: Option<Instant>,
+    last: Instant,
+}
+
+impl Title {
+    const STAY: Duration = Duration::from_millis(1800);
+
+    fn new(on: bool) -> Self {
+        Title { on, alpha: 0.0, at: None, last: Instant::now() }
+    }
+
+    fn show(&mut self) {
+        self.at = Some(Instant::now());
+    }
+
+    /// Liefert, wann es weitergeht. None = nichts zu tun.
+    fn step(&mut self) -> Option<Duration> {
+        let dt = self.last.elapsed().as_secs_f32().min(0.034);
+        self.last = Instant::now();
+        let left = self.at.filter(|_| self.on).map_or(Duration::ZERO, |t| Self::STAY.saturating_sub(t.elapsed()));
+        let goal = if left.is_zero() { 0.0 } else { 1.0 };
+        if self.alpha != goal {
+            self.alpha = match goal > self.alpha {
+                _ if !animations() => goal,
+                true => (self.alpha + dt / 0.12).min(1.0),
+                false => (self.alpha - dt / 0.35).max(0.0),
+            };
+            return Some(Duration::ZERO);
+        }
+        (!left.is_zero()).then_some(left)
+    }
+}
 
 struct Seek {
     to: f64,
@@ -2032,7 +2166,7 @@ unsafe fn show_menu(hwnd: HWND, p: *mut App) -> Result<()> {
     let line = |m: HMENU| AppendMenuW(m, MF_SEPARATOR, 0, None);
 
     let open = CreatePopupMenu()?;
-    let (menu, step, sort, back, gal) = (CreatePopupMenu()?, CreatePopupMenu()?, CreatePopupMenu()?, CreatePopupMenu()?, CreatePopupMenu()?);
+    let (menu, sort) = (CreatePopupMenu()?, CreatePopupMenu()?);
     {
         let a = &*p;
         for (i, (k, t)) in SORTS.iter().enumerate() {
@@ -2048,15 +2182,6 @@ unsafe fn show_menu(hwnd: HWND, p: *mut App) -> Result<()> {
             add(sort, CMD_DESC, down, a.desc)?;
             add(sort, CMD_ASC, up, !a.desc)?;
         }
-        for (i, (k, t)) in BACKDROPS.iter().enumerate() {
-            add(back, CMD_BACK + i, tr(t), *k == a.backdrop)?;
-        }
-        for (i, (k, t)) in MODES.iter().enumerate() {
-            add(gal, CMD_STRIP + i, tr(t), *k == a.strip.mode)?;
-        }
-        for (i, s) in STEPS.iter().enumerate() {
-            add(step, CMD_STEP + i, &format!("{s} s"), *s == a.seek_step)?;
-        }
         // Platzhalter, sonst klappt das Untermenue nicht auf. Gefuellt wird es in WM_INITMENUPOPUP.
         add(open, CMD_OPEN_OTHER, tr("Andere App auswählen …"), false)?;
         clip::prepare(open, a.path.clone());
@@ -2068,16 +2193,12 @@ unsafe fn show_menu(hwnd: HWND, p: *mut App) -> Result<()> {
         add(menu, CMD_REVEAL, tr("Im Explorer anzeigen"), false)?;
         line(menu)?;
         sub(menu, sort, tr("Sortieren nach"))?;
-        sub(menu, gal, tr("Galerie"))?;
-        sub(menu, back, tr("Hintergrund"))?;
-        sub(menu, step, tr("Spulschritt"))?;
-        line(menu)?;
         let key = |t: &str, x: Action| format!("{t}\t{}", a.keys.hint(x));
         add(menu, CMD_REPEAT, &key(tr("Wiederholung"), Action::Repeat), a.repeat)?;
         add(menu, CMD_MUTE, &key(tr("Ton aus"), Action::Mute), a.muted)?;
         add(menu, CMD_FULL, &key(tr("Vollbild"), Action::Fullscreen), a.full)?;
         line(menu)?;
-        add(menu, CMD_KEYS, tr("Tastenbelegung …"), false)?;
+        add(menu, CMD_SETTINGS, tr("Einstellungen …"), false)?;
         add(menu, CMD_CLOSE, &key(tr("Schließen"), Action::Close), false)?;
     }
     let mut pt = POINT::default();
@@ -2300,7 +2421,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         }
         WM_COPIED => app.toast(if w.0 != 0 { tr("Bild kopiert").into() } else { tr("Kopieren fehlgeschlagen").into() }),
         WM_ACTIVATEAPP => app.check_file(w.0 != 0),
-        WM_THUMB => app.dirty |= app.strip.alpha > 0.0,
+        WM_THUMB => app.dirty |= app.strip.alpha > 0.0 || app.rail.strip.alpha > 0.0,
+        WM_FOLDERS => app.rail_found(*Box::from_raw(l.0 as *mut folders::Found)),
         WM_MOUSEMOVE => app.mouse_move(xy(l).0, xy(l).1),
         WM_KEYDOWN => {
             app.key(w.0 as u16, l.0 >> 30 & 1 != 0);
@@ -2328,7 +2450,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         WM_LIST => {
             let list = Box::from_raw(l.0 as *mut Vec<Item>);
             if w.0 == app.list_gen {
-                app.set_list(*list);
+                if app.opening.take_if(|g| *g == w.0).is_some() {
+                    app.set_folder(*list);
+                } else {
+                    app.set_list(*list);
+                }
             }
         }
         WM_CLOSE if app.first_present && animations() && !IsIconic(hwnd).as_bool() => {
@@ -2353,10 +2479,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 }
 
 /// Liest und sortiert den Ordner im Hintergrund.
-fn load_list(hwnd: usize, gen: usize, file: PathBuf, key: SortKey, desc: bool, origin: usize) {
+fn load_list(hwnd: usize, gen: usize, dir: PathBuf, file: Option<PathBuf>, key: SortKey, desc: bool, origin: usize) {
     std::thread::spawn(move || {
-        let Some(dir) = file.parent() else { return };
-        let mut v = shell::folder_items(dir);
+        let mut v = shell::folder_items(&dir);
         match key {
             SortKey::Taken => {
                 // Aufnahmedaten stehen in den Dateien selbst. Dauert das laenger, zuerst nach Aenderungsdatum zeigen.
@@ -2380,7 +2505,7 @@ fn load_list(hwnd: usize, gen: usize, file: PathBuf, key: SortKey, desc: bool, o
             SortKey::Explorer => {
                 shell::sort(&mut v, key, false);
                 post_list(hwnd, gen, v);
-                if let Some(v) = shell::explorer_items(origin, &file) {
+                if let Some(v) = file.and_then(|f| shell::explorer_items(origin, &f)) {
                     log(|| "Reihenfolge aus dem Explorer uebernommen".into());
                     post_list(hwnd, gen, v);
                 }
@@ -2472,7 +2597,8 @@ fn run() -> Result<()> {
         )?;
         let _ = cache.hwnd.set(hwnd.0 as usize);
         let hw = hwnd.0 as usize;
-        load_list(hw, 0, first.path.clone(), sort, desc, origin);
+        let dir = first.path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        load_list(hw, 0, dir, Some(first.path.clone()), sort, desc, origin);
         backdrop::init(hwnd);
         backdrop::round_corners(hwnd, true);
 
@@ -2529,6 +2655,9 @@ fn run() -> Result<()> {
             thumb_bmps: HashMap::new(),
             thumb_range: 0..0,
             left: None,
+            opening: None,
+            title: Title::new(shell::get_setting(w!("ShowName"), 1) != 0),
+            rail: folders::Rail::new(folders::Side::from(shell::get_setting(w!("FolderBar"), 1))),
             list,
             cur: 0,
             list_gen: 0,
@@ -2636,6 +2765,23 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dateiname_kommt_und_geht() {
+        let mut t = super::Title::new(true);
+        assert_eq!(t.step(), None);
+        t.show();
+        while t.alpha < 1.0 {
+            assert!(t.step().is_some());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(t.step().is_some_and(|d| !d.is_zero()));
+        t.on = false;
+        while t.step().is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(t.alpha, 0.0);
+    }
+
     #[test]
     fn zoom_haelt_den_punkt_unter_der_maus() {
         // Anker 300/-200, von 1 auf 3: pan = c - (c - pan) * k

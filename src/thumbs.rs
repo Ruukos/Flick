@@ -31,6 +31,8 @@ pub enum Thumb {
 struct State {
     /// Was die Leiste gerade braucht, das Wichtigste zuerst.
     want: Vec<Item>,
+    /// Vorschaubilder der Ordnerleiste, die gehen vor.
+    covers: Vec<Item>,
     map: HashMap<PathBuf, Thumb>,
     asked: Option<Instant>,
     /// Ganzer Ordner und aktuelle Position, fuer die Vorbereitung im Hintergrund.
@@ -67,13 +69,20 @@ impl Thumbs {
         let mut st = self.st.lock().unwrap();
         if st.map.len() > self.max {
             // Nur weit Entferntes freigeben, die Umgebung bleibt beim Hin- und Herscrollen erhalten.
-            let keep: HashSet<&Path> = near(list.len(), cur, self.max).map(|i| list[i].path.as_path()).collect();
+            let covers = st.covers.clone();
+            let mut keep: HashSet<&Path> = near(list.len(), cur, self.max).map(|i| list[i].path.as_path()).collect();
+            keep.extend(covers.iter().map(|i| i.path.as_path()));
             st.map.retain(|p, t| matches!(t, Thumb::Loading) || keep.contains(p.as_path()));
         }
         st.want = items;
         st.asked = Some(Instant::now());
         (st.list, st.cur, st.done) = (list.clone(), cur, 0);
         drop(st);
+        self.cv.notify_all();
+    }
+
+    pub fn want_covers(&self, items: Vec<Item>) {
+        self.st.lock().unwrap().covers = items;
         self.cv.notify_all();
     }
 
@@ -103,7 +112,7 @@ impl Thumbs {
         let mut st = self.st.lock().unwrap();
         loop {
             let mut back = false;
-            let mut next = st.want.iter().find(|i| !st.map.contains_key(&i.path)).cloned();
+            let mut next = st.covers.iter().chain(&st.want).find(|i| !st.map.contains_key(&i.path)).cloned();
             if next.is_none() && !st.busy && st.asked.is_some() {
                 let idle = st.asked.map_or(IDLE, |t| t.elapsed());
                 if idle < IDLE {
@@ -149,7 +158,7 @@ impl Thumbs {
             if back {
                 st.busy = false;
             }
-            let shown = st.want.iter().any(|i| i.path == it.path);
+            let shown = st.covers.iter().chain(&st.want).any(|i| i.path == it.path);
             st.map.insert(it.path, tex.map_or(Thumb::Failed, |t| Thumb::Ready(t, at)));
             if shown {
                 unsafe {
