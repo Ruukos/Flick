@@ -17,6 +17,7 @@ mod setup;
 mod shell;
 mod strip;
 mod thumbs;
+mod trash;
 mod video;
 
 use backdrop::{Backdrop, BACKDROPS};
@@ -68,6 +69,8 @@ pub const WM_COPIED: u32 = WM_APP + 8;
 pub const WM_FOLDERS: u32 = WM_APP + 9;
 /// Angaben zur Datei sind gelesen.
 pub const WM_INFO: u32 = WM_APP + 10;
+/// Loeschen ist fertig oder abgebrochen.
+pub const WM_DELETED: u32 = WM_APP + 11;
 /// Haelt Video und Animationen am Laufen, waehrend Windows das Fenster verschiebt oder ein Menue zeigt.
 const TICK: usize = 1;
 /// Beendet auch dann, wenn beim Ausblenden nicht mehr gezeichnet wird (z. B. minimiert).
@@ -170,6 +173,13 @@ struct App {
     kind: Kind,
     shown: Option<Shown>,
     failed: bool,
+    /// Die letzte Datei des Ordners wurde geloescht, path zeigt noch auf sie.
+    empty: bool,
+    /// Wird gerade geloescht oder wartet auf die Antwort.
+    deleting: Option<PathBuf>,
+    ask_delete: bool,
+    /// Schon geloescht, koennte aber noch in einer vorher gelesenen Liste stehen.
+    gone: Vec<PathBuf>,
     video: Option<Video>,
     vsurf: Option<VideoSurface>,
     /// So oft ging die Grafikverbindung fuer Videos schon verloren.
@@ -493,6 +503,76 @@ impl App {
         }
     }
 
+    /// Loescht die gezeigte Datei in den Papierkorb.
+    fn delete(&mut self) {
+        // Nur was wirklich zu sehen ist: Beim schnellen Blaettern steht sonst noch das vorige Bild da.
+        let seen = self.failed || self.vsurf.is_some() || self.shown.as_ref().is_some_and(|s| s.path == self.path);
+        if self.deleting.is_some() || self.opening.is_some() || self.empty || self.strip.free() || !seen {
+            return;
+        }
+        self.deleting = Some(self.path.clone());
+        trash::ask(self.hwnd.0 as usize, self.path.clone(), self.ask_delete);
+    }
+
+    fn deleted(&mut self, d: trash::Done) {
+        let here = d.path == self.path;
+        if let trash::Outcome::Confirmed { bin, quiet } = d.outcome {
+            self.ask_delete &= !quiet;
+            if here && self.kind == Kind::Video {
+                // Die Wiedergabe haelt die Datei offen. Das letzte Bild bleibt solange stehen.
+                self.video = None;
+                self.open_video_at = None;
+                self.seek = None;
+                self.dirty = true;
+            }
+            return trash::start(self.hwnd.0 as usize, d.path, bin);
+        }
+        self.deleting = None;
+        if d.outcome != trash::Outcome::Gone {
+            // Bei einer Rueckfrage von Windows ist das Video schon beendet.
+            if here && self.kind == Kind::Video && self.video.is_none() {
+                self.enter();
+            }
+            if d.outcome == trash::Outcome::Failed {
+                self.toast(tr("Löschen fehlgeschlagen").into());
+            }
+            return;
+        }
+        self.gone.push(d.path.clone());
+        self.forget(std::slice::from_ref(&d.path));
+        let mut list = self.list.to_vec();
+        list.retain(|i| i.path != d.path);
+        if here {
+            self.stop_strip();
+            // Es rueckt die naechste Datei nach, am Ende die vorige.
+            match list.get(self.cur.min(list.len().saturating_sub(1))) {
+                Some(next) => (self.path, self.kind) = (next.path.clone(), next.kind),
+                None => return self.show_empty(),
+            }
+        }
+        if list.len() != self.list.len() {
+            self.set_list(list);
+        }
+        if here {
+            self.enter();
+        }
+        let name = d.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.toast(format!("{} {name}", tr("Gelöscht:")));
+    }
+
+    fn show_empty(&mut self) {
+        self.kind = Kind::Image;
+        self.enter();
+        self.cache.st.lock().unwrap().set_list(vec![], 0);
+        self.list = Arc::new(vec![]);
+        self.cur = 0;
+        self.strip.jump(0);
+        self.thumb_range = 0..0;
+        self.info = None;
+        self.shown = None;
+        (self.failed, self.empty, self.dirty) = (true, true, true);
+    }
+
     /// Beim Wechsel in ein anderes Programm den Stand der Datei merken, bei der Rueckkehr vergleichen.
     fn check_file(&mut self, back: bool) {
         let now = shell::item_now(self.path.clone());
@@ -525,6 +605,7 @@ impl App {
         self.seek = None;
         self.vsurf = None;
         self.failed = false;
+        self.empty = false;
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
         self.aim = (1.0, (0.0, 0.0));
@@ -545,6 +626,9 @@ impl App {
 
     /// Uebernimmt das fertige Bild aus dem Cache.
     fn pull(&mut self) {
+        if self.empty {
+            return;
+        }
         let slot = self.cache.st.lock().unwrap().slots.get(&self.path).cloned();
         match slot {
             Some(Slot::Ready(pic) | Slot::Quick(Some(pic))) => {
@@ -968,7 +1052,12 @@ impl App {
                 } else {
                     tr("Windows kann dieses Bild nicht lesen.")
                 };
-                self.label(&d, &format!("{name}\n{hint}"), self.size.1 / 2.0)?;
+                let text = if self.empty {
+                    tr("In diesem Ordner sind keine Fotos oder Videos mehr.").into()
+                } else {
+                    format!("{name}\n{hint}")
+                };
+                self.label(&d, &text, self.size.1 / 2.0)?;
             } else if let Some((t, _)) = &self.toast {
                 let above = if self.strip.alpha > 0.0 { self.strip_h() } else { 30.0 * self.dpi };
                 self.label(&d, t, self.size.1 - above - 24.0 * self.dpi)?;
@@ -1875,6 +1964,7 @@ impl App {
             Action::ZoomIn => self.zoom_at(1.25, self.size.0 / 2.0, self.view_h() / 2.0),
             Action::ZoomOut => self.zoom_at(0.8, self.size.0 / 2.0, self.view_h() / 2.0),
             Action::Fullscreen => post(self.hwnd, WM_FULLSCREEN),
+            Action::Delete => self.delete(),
             Action::Close => close(self.hwnd),
             Action::WheelBrowse | Action::WheelVolume | Action::WheelZoom | Action::WheelSeek => {}
         }
@@ -1947,8 +2037,13 @@ impl App {
                 self.title.on = c == CMD_NAME;
                 self.title.show();
             }
+            c if c == CMD_ASK || c == CMD_ASK + 1 => self.ask_delete = c == CMD_ASK,
             c if (CMD_STEP..CMD_STEP + STEPS.len()).contains(&c) => {
                 self.seek_step = STEPS[c - CMD_STEP];
+            }
+            CMD_DELETE => {
+                self.delete();
+                return;
             }
             CMD_REVEAL => shell::reveal(&self.path),
             CMD_FULL => post(self.hwnd, WM_FULLSCREEN),
@@ -2026,6 +2121,7 @@ impl App {
         set(w!("ShowName"), self.title.on as u32);
         set(w!("FolderBar"), self.rail.side as u32);
         set(w!("SeekStep"), self.seek_step);
+        set(w!("AskDelete"), self.ask_delete as u32);
         set(w!("Sort"), index(&SORTS, self.sort));
         set(w!("Descending"), self.desc as u32);
         set(w!("Background"), index(&BACKDROPS, self.backdrop));
@@ -2295,8 +2391,10 @@ const CMD_COPY_FILE: usize = 9;
 const CMD_COPY_IMAGE: usize = 10;
 const CMD_OPEN_OTHER: usize = 11;
 const CMD_SETTINGS: usize = 12;
+const CMD_DELETE: usize = 13;
 const CMD_FOLDERS: usize = 20;
 const CMD_NAME: usize = 30;
+const CMD_ASK: usize = 40;
 const CMD_STEP: usize = 50;
 const CMD_SORT: usize = 100;
 const CMD_BACK: usize = 200;
@@ -2458,16 +2556,21 @@ unsafe fn show_menu(hwnd: HWND, p: *mut App) -> Result<()> {
         }
         // Platzhalter, sonst klappt das Untermenue nicht auf. Gefuellt wird es in WM_INITMENUPOPUP.
         add(open, CMD_OPEN_OTHER, tr("Andere App auswählen …"), false)?;
-        clip::prepare(open, a.path.clone());
-        sub(menu, open, tr("Öffnen mit"))?;
-        add(menu, CMD_COPY_FILE, tr("Datei kopieren"), false)?;
-        if a.kind == Kind::Image {
-            add(menu, CMD_COPY_IMAGE, tr("Bild kopieren"), false)?;
-        }
-        add(menu, CMD_REVEAL, tr("Im Explorer anzeigen"), false)?;
-        line(menu)?;
-        sub(menu, sort, tr("Sortieren nach"))?;
         let key = |t: &str, x: Action| format!("{t}\t{}", a.keys.hint(x));
+        if a.empty {
+            let _ = DestroyMenu(open);
+        } else {
+            clip::prepare(open, a.path.clone());
+            sub(menu, open, tr("Öffnen mit"))?;
+            add(menu, CMD_COPY_FILE, tr("Datei kopieren"), false)?;
+            if a.kind == Kind::Image {
+                add(menu, CMD_COPY_IMAGE, tr("Bild kopieren"), false)?;
+            }
+            add(menu, CMD_REVEAL, tr("Im Explorer anzeigen"), false)?;
+            add(menu, CMD_DELETE, &key(tr("Löschen"), Action::Delete), false)?;
+            line(menu)?;
+        }
+        sub(menu, sort, tr("Sortieren nach"))?;
         add(menu, CMD_REPEAT, &key(tr("Wiederholung"), Action::Repeat), a.repeat)?;
         add(menu, CMD_MUTE, &key(tr("Ton aus"), Action::Mute), a.muted)?;
         add(menu, CMD_FULL, &key(tr("Vollbild"), Action::Fullscreen), a.full)?;
@@ -2699,6 +2802,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         WM_COPIED => app.toast(if w.0 != 0 { tr("Bild kopiert").into() } else { tr("Kopieren fehlgeschlagen").into() }),
         WM_ACTIVATEAPP => app.check_file(w.0 != 0),
         WM_THUMB => app.dirty |= app.strip.alpha > 0.0 || app.rail.strip.alpha > 0.0,
+        WM_DELETED => app.deleted(*Box::from_raw(l.0 as *mut trash::Done)),
         WM_INFO => app.info_found(*Box::from_raw(l.0 as *mut info::Info)),
         WM_FOLDERS => app.rail_found(*Box::from_raw(l.0 as *mut folders::Found)),
         WM_MOUSEMOVE => app.mouse_move(xy(l).0, xy(l).1),
@@ -2731,7 +2835,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         WM_READY => app.pull(),
         WM_MEDIA => app.media_event(w.0, l.0 as i32, (l.0 >> 32) as u32),
         WM_LIST => {
-            let list = Box::from_raw(l.0 as *mut Vec<Item>);
+            let mut list = Box::from_raw(l.0 as *mut Vec<Item>);
+            if !app.gone.is_empty() {
+                // Aus dem Papierkorb zurueckgeholte Dateien gibt es wieder.
+                list.retain(|i| !app.gone.contains(&i.path) || i.path.exists());
+            }
             if w.0 == app.list_gen {
                 if app.opening.take_if(|g| *g == w.0).is_some() {
                     app.set_folder(*list);
@@ -2908,6 +3016,10 @@ fn run() -> Result<()> {
             path: first.path,
             shown: None,
             failed: false,
+            empty: false,
+            deleting: None,
+            ask_delete: shell::get_setting(w!("AskDelete"), 1) != 0,
+            gone: vec![],
             video: None,
             vsurf: None,
             video_lost: 0,

@@ -60,6 +60,19 @@ const TABLE: &[(&str, &str)] = &[
     ("Öffnen mit", "Open with"),
     ("Andere App auswählen …", "Choose another app …"),
     ("Datei kopieren", "Copy file"),
+    ("Löschen", "Delete"),
+    ("Gelöscht:", "Deleted:"),
+    ("Löschen fehlgeschlagen", "Deleting failed"),
+    ("In diesem Ordner sind keine Fotos oder Videos mehr.", "There are no more photos or videos in this folder."),
+    (
+        "Auf diesem Laufwerk gibt es keinen Papierkorb. Datei endgültig löschen?",
+        "This drive has no Recycle Bin. Permanently delete the file?",
+    ),
+    ("Datei in den Papierkorb verschieben?", "Move the file to the Recycle Bin?"),
+    ("Nicht mehr nachfragen", "Don't ask again"),
+    ("Vor dem Löschen", "Before deleting"),
+    ("Nachfragen", "Ask"),
+    ("Nicht nachfragen", "Don't ask"),
     ("Bild kopieren", "Copy image"),
     ("Datei kopiert", "File copied"),
     ("Bild kopiert", "Image copied"),
@@ -181,6 +194,7 @@ mod tests {
             include_str!("folders.rs"),
             include_str!("info.rs"),
             include_str!("setup.rs"),
+            include_str!("trash.rs"),
         ];
         let mut n = 0;
         for s in src {

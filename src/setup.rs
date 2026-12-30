@@ -33,7 +33,9 @@ fn state() -> &'static str {
     }
 }
 
-fn ask() -> Result<i32> {
+/// Zeigt einen Aufgabendialog. Liefert den Knopf und ob der Haken gesetzt ist.
+pub fn show(c: &TASKDIALOGCONFIG) -> Result<(i32, bool)> {
+    type Show = unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut BOOL) -> HRESULT;
     unsafe {
         let file = std::env::temp_dir().join(format!("flick-setup-{}.manifest", std::process::id()));
         let made = std::fs::write(&file, MANIFEST);
@@ -44,17 +46,20 @@ fn ask() -> Result<i32> {
         }
         let mut cookie = 0;
         ActivateActCtx(Some(ctx?), &mut cookie)?;
-        let r = dialog();
+        let r = (|| {
+            let lib = LoadLibraryW(w!("comctl32.dll"))?;
+            let show = GetProcAddress(lib, s!("TaskDialogIndirect")).ok_or(Error::from(E_NOTIMPL))?;
+            let show: Show = std::mem::transmute(show);
+            let (mut hit, mut tick) = (0, BOOL(0));
+            show(c, &mut hit, std::ptr::null_mut(), &mut tick).ok()?;
+            Ok((hit, tick.as_bool()))
+        })();
         let _ = DeactivateActCtx(0, cookie);
         r
     }
 }
 
-unsafe fn dialog() -> Result<i32> {
-    type Show = unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut BOOL) -> HRESULT;
-    let lib = LoadLibraryW(w!("comctl32.dll"))?;
-    let show = GetProcAddress(lib, s!("TaskDialogIndirect")).ok_or(Error::from(E_NOTIMPL))?;
-    let show: Show = std::mem::transmute(show);
+fn ask() -> Result<i32> {
     let set = HSTRING::from(tr("Als Standard einrichten\nMeldet Flick bei Windows an und öffnet die Seite, auf der du Flick als Standard-App auswählst."));
     let del = HSTRING::from(tr("Abmelden\nEntfernt alle Einträge in Windows, die gespeicherten Einstellungen und den Vorschau-Cache."));
     let (head, text) = (HSTRING::from(tr("Was soll Flick tun?")), HSTRING::from(state()));
@@ -74,9 +79,7 @@ unsafe fn dialog() -> Result<i32> {
         nDefaultButton: SET,
         ..Default::default()
     };
-    let mut hit = 0;
-    show(&c, &mut hit, std::ptr::null_mut(), std::ptr::null_mut()).ok()?;
-    Ok(hit)
+    Ok(show(&c)?.0)
 }
 
 /// Ersatz, falls der schoenere Dialog nicht verfuegbar ist.

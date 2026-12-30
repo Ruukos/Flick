@@ -20,8 +20,24 @@ const CF_HDROP: u32 = 15;
 
 // ---------- Zwischenablage ----------
 
-/// Laufende Kopien. Beendet man Flick sofort danach, wird darauf noch kurz gewartet.
+/// Laufende Kopien und Loeschvorgaenge. Beendet man Flick sofort danach, wird darauf noch kurz gewartet.
 static BUSY: AtomicUsize = AtomicUsize::new(0);
+
+/// Solange es lebt, wartet das Beenden darauf.
+pub struct Busy;
+
+impl Busy {
+    pub fn new() -> Busy {
+        BUSY.fetch_add(1, Ordering::SeqCst);
+        Busy
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 pub fn finish() {
     let t = Instant::now();
@@ -85,7 +101,7 @@ fn drop_files(path: &Path) -> Vec<u8> {
 
 /// Kopiert das Bild in voller Aufloesung. Das Dekodieren laeuft nebenher, das Ergebnis meldet WM_COPIED.
 pub fn copy_image(cache: &'static crate::cache::Cache, path: PathBuf, frame: usize, hwnd: usize) {
-    BUSY.fetch_add(1, Ordering::SeqCst);
+    let busy = Busy::new();
     std::thread::spawn(move || {
         let r = unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -99,7 +115,7 @@ pub fn copy_image(cache: &'static crate::cache::Cache, path: PathBuf, frame: usi
                 })
         };
         crate::log(|| format!("Bild kopiert: {r:?}"));
-        BUSY.fetch_sub(1, Ordering::SeqCst);
+        drop(busy);
         unsafe {
             let _ = PostMessageW(Some(HWND(hwnd as _)), crate::WM_COPIED, WPARAM(r.is_ok() as usize), LPARAM(0));
         }

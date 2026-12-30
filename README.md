@@ -19,7 +19,7 @@ Flick is not code-signed, so Windows may show a "Windows protected your PC" warn
 |--|--|
 | Mouse wheel | next / previous file, the gallery fades in while you scroll |
 | Middle click (outside the gallery) | close |
-| Right-click | menu: open with, copy file, copy image, show in Explorer, sorting, repeat, mute, full screen, settings |
+| Right-click | menu: open with, copy file, copy image, show in Explorer, delete, sorting, repeat, mute, full screen, settings |
 | Click a gallery thumbnail | jump to that file |
 | Drag the gallery with the left button | flick through it with momentum; the faster the swipe and the larger the folder, the further it goes |
 | Middle click on the gallery | auto-scroll: move the mouse left or right to set speed and direction, click again to stop |
@@ -38,13 +38,15 @@ Flick is not code-signed, so Windows may show a "Windows protected your PC" warn
 | Move the mouse to the top center | file name with details: resolution, size, dates, camera and exposure, or length, frame rate, codec and bit rate |
 | Move the mouse to the bottom edge | gallery, plus timeline and volume slider for videos |
 
-Keyboard: left/right arrow or `A`/`D` to browse, Home/End to jump to the first or last file, Page Down/Page Up for the next or previous folder, O to switch the folder bar between left and right, `W` or up arrow to seek forward and `S` or down arrow to seek back in a video (hold to keep going), Shift + up/down arrow for volume, Space to pause, `M` to mute, `R` to toggle repeat, `F11` or Enter for full screen, `Esc` to leave full screen and to close.
+Keyboard: left/right arrow or `A`/`D` to browse, Home/End to jump to the first or last file, Page Down/Page Up for the next or previous folder, O to switch the folder bar between left and right, `W` or up arrow to seek forward and `S` or down arrow to seek back in a video (hold to keep going), Shift + up/down arrow for volume, Space to pause, `M` to mute, `R` to toggle repeat, Delete to delete the current file, `F11` or Enter for full screen, `Esc` to leave full screen and to close.
 
 Keys, mouse buttons and wheel combinations can be changed: right-click, "Settings …", then "Customize …". Click a field and press the new input, or right-click a field to clear it. Each input can only be used once.
 
-The settings (right-click, "Settings …") also hold the background, the gallery, the side of the folder bar (left, right, off), the seek step (1 to 60 seconds) and whether the file name shows briefly at the top when a file opens.
+The settings (right-click, "Settings …") also hold the background, the gallery, the side of the folder bar (left, right, off), the seek step (1 to 60 seconds), whether to ask before deleting and whether the file name shows briefly at the top when a file opens.
 
 "Copy file" works like Ctrl+C in Explorer. "Copy image" puts the picture itself on the clipboard at full resolution, ready to paste into Paint or a chat. If you edit the current file in another program, Flick reloads it when you come back.
+
+Deleting moves the current file to the Recycle Bin and shows the next one. Flick asks first; tick "Don't ask again" to skip that, and turn it back on in the settings under "Before deleting". If a file cannot go to the Recycle Bin, for example on a USB stick or a network drive, there is always a prompt before it is deleted for good.
 
 All settings are remembered, as well as the size and position of the window.
 

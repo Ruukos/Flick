@@ -38,6 +38,7 @@ pub enum Action {
     ZoomIn,
     ZoomOut,
     Fullscreen,
+    Delete,
     Close,
 }
 
@@ -58,7 +59,7 @@ const fn k(v: VIRTUAL_KEY) -> Input {
 }
 
 use Action::*;
-pub const ACTIONS: [Def; 22] = [
+pub const ACTIONS: [Def; 23] = [
     def(WheelBrowse, "Blättern", "WheelBrowse", WHEEL, 0),
     def(WheelVolume, "Lautstärke", "WheelVolume", SHIFT | WHEEL, 0),
     def(WheelZoom, "Zoom", "WheelZoom", CTRL | WHEEL, 0),
@@ -80,6 +81,7 @@ pub const ACTIONS: [Def; 22] = [
     def(ZoomIn, "Vergrößern", "ZoomIn", 0, 0),
     def(ZoomOut, "Verkleinern", "ZoomOut", 0, 0),
     def(Fullscreen, "Vollbild", "Fullscreen", k(VK_F11), k(VK_RETURN)),
+    def(Delete, "Löschen", "Delete", k(VK_DELETE), 0),
     def(Close, "Schließen", "Close", MIDDLE, k(VK_ESCAPE)),
 ];
 
@@ -113,6 +115,9 @@ impl Bindings {
         }
         if v < 4 {
             b.yield_to_own(&[NextFolder, PrevFolder, FolderSide]);
+        }
+        if v < 5 {
+            b.yield_to_own(&[Delete]);
         }
         b
     }
@@ -163,7 +168,7 @@ impl Bindings {
     }
 
     pub fn save(&self) {
-        set_setting(VERSION, 4);
+        set_setting(VERSION, 5);
         for (i, d) in ACTIONS.iter().enumerate() {
             for s in 0..2 {
                 set_setting(PCWSTR(name(d, s).as_ptr()), self.0[i][s]);
