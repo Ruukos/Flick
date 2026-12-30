@@ -245,6 +245,7 @@ pub fn unregister() {
         for k in [w!("Software\\Classes\\Flick.Media"), w!("Software\\Classes\\Applications\\flick.exe"), KEY] {
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, k);
         }
+        crate::disk::remove();
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
         MessageBoxW(None, &HSTRING::from(tr("Flick wurde abgemeldet. Die Datei flick.exe kann jetzt gelöscht werden.")), w!("Flick"), MB_ICONINFORMATION);
     }

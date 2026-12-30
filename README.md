@@ -9,7 +9,7 @@ Unzip the folder to a permanent location. Then either:
 - drag a photo, video or folder onto `flick.exe`, or start `flick.exe` and pick a file, or
 - run `Set as default.cmd` and choose Flick in the Windows settings page that opens. After that, photos and videos open in Flick with a double-click.
 
-`Unregister.cmd` removes all of Flick's registry entries again, including your saved settings. After that you can delete the folder.
+`Unregister.cmd` removes all of Flick's registry entries again, including your saved settings, and its thumbnail cache. After that you can delete the folder.
 
 Flick is not code-signed, so Windows may show a "Windows protected your PC" warning the first time you start it.
 
@@ -68,6 +68,7 @@ Flick uses the decoders built into Windows. JPEG, PNG, GIF (animated), BMP, TIFF
 - JPEGs are scaled down to screen size while they are being decompressed; full resolution is only loaded when you zoom in.
 - Up to 8 files ahead in the scroll direction are kept ready on the GPU, for videos the first frame.
 - Gallery thumbnails for the whole folder are prepared in the background as soon as the gallery is used, and stay in memory (up to 192 MB). Very large folders keep the area around the current file.
+- Thumbnails are also cached on disk, so they appear at once the next time. The cache is in `%LOCALAPPDATA%\Flick\thumbs` and uses at most about 256 MB. You can delete that folder at any time while Flick is closed.
 - Videos use the hardware decoder and Direct3D 11. Nothing is drawn unless something changes.
 
 ## Building from source

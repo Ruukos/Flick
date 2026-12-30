@@ -4,6 +4,7 @@ mod backdrop;
 mod cache;
 mod dates;
 mod decode;
+mod disk;
 mod keys;
 mod lang;
 mod panel;

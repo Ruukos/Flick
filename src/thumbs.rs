@@ -1,5 +1,6 @@
-//! Vorschaubilder fuer die Galerieleiste. Quelle ist der Vorschau-Cache von Windows.
+//! Vorschaubilder fuer die Galerieleiste. Quellen der Reihe nach: eigener Cache (disk.rs), Windows, Original.
 use crate::decode::{wide, Decoder, Raw};
+use crate::disk::{self, Disk};
 use crate::shell::{Item, Kind};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -48,12 +49,13 @@ pub struct Thumbs {
     /// Kantenlaenge in Pixeln.
     size: u32,
     max: usize,
+    disk: OnceLock<Option<Mutex<Disk>>>,
 }
 
 impl Thumbs {
     pub fn start(cache: &'static crate::cache::Cache, hwnd: usize, size: u32) -> &'static Thumbs {
         let t: &'static Thumbs =
-            Box::leak(Box::new(Thumbs { st: Mutex::default(), cv: Condvar::new(), hwnd, size, max: limit(size) }));
+            Box::leak(Box::new(Thumbs { st: Mutex::default(), cv: Condvar::new(), hwnd, size, max: limit(size), disk: OnceLock::new() }));
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         for _ in 0..(cores / 2).clamp(3, 6) {
             std::thread::spawn(move || t.worker(&cache.dev));
@@ -119,31 +121,62 @@ impl Thumbs {
             st.busy |= back;
             st.map.insert(it.path.clone(), Thumb::Loading);
             drop(st);
-            let raw = unsafe { from_shell(&it.path, self.size) }.or_else(|_| {
-                let s = self.size * 3;
-                dec.pixels(&it.path, it.kind, (s, s), false)
-            });
-            let tex = raw.and_then(|r| {
-                let mut px = square(&r, self.size);
+            let begin = Instant::now();
+            let (px, from) = self.pixels(&dec, &it);
+            let tex = px.and_then(|mut px| {
                 finish(&mut px, self.size, it.kind == Kind::Video);
                 dec.upload(&px, self.size, self.size)
             });
             if let Err(e) = &tex {
                 crate::log(|| format!("Vorschau {}: {e}", it.path.display()));
             }
-            crate::log(|| format!("Vorschau fertig{}: {}", if back { " (Vorrat)" } else { "" }, it.path.display()));
+            crate::log(|| {
+                let ms = begin.elapsed().as_secs_f64() * 1000.0;
+                format!("Vorschau fertig{} aus {from} in {ms:.1} ms: {}", if back { " (Vorrat)" } else { "" }, it.path.display())
+            });
+            // Aus dem eigenen Cache geht es so schnell, dass Einblenden nur wie Nachladen aussaehe.
+            let now = Instant::now();
+            let at = if from == CACHE { now.checked_sub(Duration::from_secs(1)).unwrap_or(now) } else { now };
             st = self.st.lock().unwrap();
             if back {
                 st.busy = false;
             }
             let shown = st.want.iter().any(|i| i.path == it.path);
-            st.map.insert(it.path, tex.map_or(Thumb::Failed, |t| Thumb::Ready(t, Instant::now())));
+            st.map.insert(it.path, tex.map_or(Thumb::Failed, |t| Thumb::Ready(t, at)));
             if shown {
                 unsafe {
                     let _ = PostMessageW(Some(HWND(self.hwnd as _)), crate::WM_THUMB, WPARAM(0), LPARAM(0));
                 }
             }
         }
+    }
+}
+
+const CACHE: &str = "Cache";
+
+impl Thumbs {
+    /// Quadratische Vorschau ohne runde Ecken, dazu der Name der Quelle fuers Protokoll.
+    fn pixels(&self, dec: &Decoder, it: &Item) -> (Result<Vec<u8>>, &'static str) {
+        let disk = self.disk.get_or_init(|| Disk::start().map(Mutex::new)).as_ref();
+        let key = disk::key(it, self.size);
+        if let Some(d) = disk {
+            let hit = d.lock().unwrap().get(key);
+            if let Some(px) = hit.and_then(|b| dec.unpack(&b, self.size).ok()) {
+                return (Ok(px), CACHE);
+            }
+        }
+        let (raw, from) = match unsafe { from_shell(&it.path, self.size) } {
+            Ok(r) => (Ok(r), "Windows"),
+            Err(_) => (dec.pixels(&it.path, it.kind, (self.size * 3, self.size * 3), false), "Original"),
+        };
+        let px = raw.map(|r| square(&r, self.size));
+        if let (Some(d), Ok(px)) = (disk, &px) {
+            match dec.pack(px, self.size) {
+                Ok(b) => d.lock().unwrap().put(key, &b),
+                Err(e) => crate::log(|| format!("Vorschau packen: {e}")),
+            }
+        }
+        (px, from)
     }
 }
 

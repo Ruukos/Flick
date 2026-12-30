@@ -124,6 +124,66 @@ impl Decoder {
         t.ok_or_else(|| E_FAIL.into())
     }
 
+    /// Kleines quadratisches Bild fuer den Vorschau-Cache packen: JPEG, mit Transparenz PNG.
+    pub fn pack(&self, px: &[u8], size: u32) -> Result<Vec<u8>> {
+        let opaque = px.chunks_exact(4).all(|p| p[3] == 255);
+        unsafe {
+            let mem = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
+            let kind = if opaque { GUID_ContainerFormatJpeg } else { GUID_ContainerFormatPng };
+            let enc = self.wic.CreateEncoder(&kind, std::ptr::null())?;
+            enc.Initialize(&mem, WICBitmapEncoderNoCache)?;
+            let (mut f, mut opt) = (None, None);
+            enc.CreateNewFrame(&mut f, &mut opt)?;
+            let f = f.ok_or(Error::from(E_FAIL))?;
+            f.Initialize(opt.as_ref())?;
+            f.SetSize(size, size)?;
+            let want = if opaque { GUID_WICPixelFormat24bppBGR } else { GUID_WICPixelFormat32bppBGRA };
+            let mut fmt = want;
+            f.SetPixelFormat(&mut fmt)?;
+            if fmt != want {
+                return Err(E_FAIL.into());
+            }
+            if opaque {
+                let rgb: Vec<u8> = px.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+                f.WritePixels(size, size * 3, &rgb)?;
+            } else {
+                f.WritePixels(size, size * 4, px)?;
+            }
+            f.Commit()?;
+            enc.Commit()?;
+            let mut n = 0u64;
+            mem.Seek(0, STREAM_SEEK_END, Some(&mut n))?;
+            mem.Seek(0, STREAM_SEEK_SET, None)?;
+            let mut out = vec![0u8; n as usize];
+            let mut got = 0;
+            mem.Read(out.as_mut_ptr() as _, n as u32, Some(&mut got)).ok()?;
+            if got as u64 != n || n == 0 {
+                return Err(E_FAIL.into());
+            }
+            Ok(out)
+        }
+    }
+
+    /// Gegenstueck zu pack. Liefert nur Bilder der erwarteten Groesse.
+    pub fn unpack(&self, img: &[u8], size: u32) -> Result<Vec<u8>> {
+        unsafe {
+            let s = self.wic.CreateStream()?;
+            s.InitializeFromMemory(img)?;
+            let f = self.wic.CreateDecoderFromStream(&s, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
+            let (mut w, mut h) = (0, 0);
+            f.GetSize(&mut w, &mut h)?;
+            if (w, h) != (size, size) {
+                return Err(E_FAIL.into());
+            }
+            let conv = self.wic.CreateFormatConverter()?;
+            let to = &GUID_WICPixelFormat32bppBGRA;
+            conv.Initialize(&f, to, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+            let mut px = vec![0u8; size as usize * size as usize * 4];
+            conv.CopyPixels(std::ptr::null(), size * 4, &mut px)?;
+            Ok(px)
+        }
+    }
+
     fn image(&self, path: &Path, screen: (u32, u32), full: bool) -> Result<Raw> {
         unsafe {
             let wp = wide(path);
