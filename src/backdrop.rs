@@ -21,7 +21,7 @@ pub enum Backdrop {
     Acrylic,
     Transparent,
     Black,
-    /// Offizielle Schnittstelle Windows.UI.Composition als eigene Ebene hinter dem Bild.
+    /// Staerker weichgezeichnet: offizielle Schnittstelle Windows.UI.Composition als eigene Ebene hinter dem Bild.
     Layered,
 }
 
@@ -30,7 +30,7 @@ pub const BACKDROPS: [(Backdrop, &str); 4] =
         (Backdrop::Acrylic, "Acryl"),
         (Backdrop::Transparent, "Transparent"),
         (Backdrop::Black, "Schwarz"),
-        (Backdrop::Layered, "Acryl (Windows-Komposition)"),
+        (Backdrop::Layered, "Acryl stark"),
     ];
 
 impl Backdrop {
@@ -56,32 +56,6 @@ pub fn init(hwnd: HWND) {
     }
 }
 
-/// Versuche, siehe `probe`.
-pub fn probes(hwnd: HWND) {
-    use windows::Win32::Graphics::Gdi::*;
-    use windows::Win32::UI::Controls::MARGINS;
-    unsafe {
-        if crate::probe("bb") {
-            let rgn = CreateRectRgn(0, 0, -1, -1);
-            let b = DWM_BLURBEHIND { dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION, fEnable: true.into(), hRgnBlur: rgn, ..Default::default() };
-            crate::log(|| format!("bb {:?}", DwmEnableBlurBehindWindow(hwnd, &b)));
-        }
-        if let Some(v) = crate::probe_val("sb") {
-            crate::log(|| format!("sb {:?}", attr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, v.parse().unwrap_or(0))));
-        }
-        if let Some(v) = crate::probe_val("nc") {
-            crate::log(|| format!("nc {:?}", attr(hwnd, DWMWA_NCRENDERING_POLICY, v.parse().unwrap_or(0))));
-        }
-        if crate::probe("cc") {
-            crate::log(|| format!("cc {:?}", attr(hwnd, DWMWA_CAPTION_COLOR, 0xFFFF_FFFE)));
-        }
-        if crate::probe("ef") {
-            let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-            crate::log(|| format!("ef {:?}", DwmExtendFrameIntoClientArea(hwnd, &m)));
-        }
-    }
-}
-
 pub fn round_corners(hwnd: HWND, on: bool) {
     let v = if on { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
     unsafe {
@@ -95,12 +69,13 @@ pub fn round_corners(hwnd: HWND, on: bool) {
 pub fn apply(hwnd: HWND, b: Backdrop, layer: &mut Option<Layer>) {
     let state = if b == Backdrop::Acrylic { Accent::Blur } else { Accent::Clear };
     if b != Backdrop::Layered {
-        leave(hwnd, layer, state);
+        if layer.take().is_some() {
+            let _ = unsafe { attr(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, 0) };
+        }
+        unsafe { accent(hwnd, state) };
     } else {
         // Der Accent zuerst: Er nimmt sonst den Host-Hintergrund der Ebene wieder weg.
-        if !crate::probe("np") {
-            unsafe { accent(hwnd, Accent::Clear) };
-        }
+        unsafe { accent(hwnd, Accent::Clear) };
         if layer.is_none() {
             match Layer::new(hwnd) {
                 Ok(l) => *layer = Some(l),
@@ -116,41 +91,6 @@ pub fn apply(hwnd: HWND, b: Backdrop, layer: &mut Option<Layer>) {
         }
     }
     crate::log(|| format!("Hintergrund {b:?}, Ebene: {}", layer.is_some()));
-}
-
-fn leave(hwnd: HWND, layer: &mut Option<Layer>, state: Accent) {
-    use windows::Win32::UI::WindowsAndMessaging::*;
-    let had = layer.is_some();
-    unsafe {
-        if !had {
-            accent(hwnd, state);
-        } else if crate::probe("v1") {
-            accent(hwnd, state);
-            layer.take();
-        } else if crate::probe("v2") {
-            layer.take();
-            accent(hwnd, state);
-        } else if crate::probe("v3") {
-            layer.take();
-            let _ = attr(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, 0);
-            accent(hwnd, Accent::Off);
-            accent(hwnd, state);
-        } else if crate::probe("v4") {
-            if let Some(l) = layer {
-                let _ = l.visual.SetIsVisible(false);
-            }
-            accent(hwnd, state);
-        } else if crate::probe("v5") {
-            layer.take();
-            let _ = attr(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, 0);
-            accent(hwnd, state);
-            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        } else {
-            layer.take();
-            let _ = attr(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, 0);
-            accent(hwnd, state);
-        }
-    }
 }
 
 /// Die Acryl-Ebene. Die Felder halten die Verbindung zum Fenster.
@@ -295,8 +235,6 @@ impl IGraphicsEffectD2D1Interop_Impl for Effect_Impl {
 
 #[derive(Clone, Copy)]
 enum Accent {
-    #[allow(dead_code)]
-    Off,
     /// ACCENT_ENABLE_TRANSPARENTGRADIENT mit eigener Farbe (Flag 2) und Deckkraft 0.
     Clear,
     /// ACCENT_ENABLE_ACRYLICBLURBEHIND.
@@ -322,7 +260,6 @@ unsafe fn accent(hwnd: HWND, a: Accent) -> bool {
     let Some(f) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) else { return false };
     let f: extern "system" fn(HWND, *mut Data) -> BOOL = std::mem::transmute(f);
     let (state, flags, color) = match a {
-        Accent::Off => (0, 0, 0),
         Accent::Clear => (2, 2, 0),
         Accent::Blur => (4, 0, 0x0100_0000),
     };

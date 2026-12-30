@@ -55,7 +55,6 @@ const WM_FULLSCREEN: u32 = WM_APP + 5;
 const WM_MENU: u32 = WM_APP + 6;
 /// Ausblenden ist fertig, jetzt wirklich beenden.
 const WM_DONE: u32 = WM_APP + 7;
-const WM_PROBE: u32 = WM_APP + 20;
 /// Haelt Video und Animationen am Laufen, waehrend Windows das Fenster verschiebt oder ein Menue zeigt.
 const TICK: usize = 1;
 /// Beendet auch dann, wenn beim Ausblenden nicht mehr gezeichnet wird (z. B. minimiert).
@@ -274,12 +273,6 @@ impl Gfx {
                 }
             };
             let alpha = dcomp.is_some();
-            if let (true, Some((dc, _, v))) = (probe("fx"), &dcomp) {
-                let g = dc.CreateEffectGroup()?;
-                g.SetOpacity2(1.0)?;
-                v.SetEffect(&g)?;
-                dc.Commit()?;
-            }
             let _ = dxgi.SetMaximumFrameLatency(1);
             let _ = fac.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
@@ -655,8 +648,7 @@ impl App {
                 Backdrop::Black.tint()
             };
             // Blende: alles in eine Ebene zeichnen und diese mit Deckkraft auftragen. Ausserhalb der Blende
-            // laeuft hier nichts Zusaetzliches. Eine IDCompositionEffectGroup am Visual ist tabu:
-            // sie ist der Verdacht, warum 0.7.0 und 0.7.1 auf Windows 11 nicht mehr durchsichtig waren.
+            // laeuft hier nichts Zusaetzliches.
             let fading = self.opacity < 1.0;
             if fading {
                 d.Clear(Some(&rgba(0.0, 0.0, 0.0, if self.gfx.alpha { 0.0 } else { 1.0 })));
@@ -1751,20 +1743,6 @@ fn index<T: PartialEq + Copy>(all: &[(T, &str)], v: T) -> u32 {
     all.iter().position(|x| x.0 == v).unwrap_or(0) as u32
 }
 
-/// Versuchsschalter fuer Messungen auf echtem Windows, nur mit --features probe.
-pub fn probe(flag: &str) -> bool {
-    cfg!(feature = "probe") && std::env::var("FLICK_PROBE").is_ok_and(|v| v.split(',').any(|f| f == flag))
-}
-
-/// Wert eines Schalters der Form name:wert.
-pub fn probe_val(name: &str) -> Option<String> {
-    if !cfg!(feature = "probe") {
-        return None;
-    }
-    let v = std::env::var("FLICK_PROBE").ok()?;
-    v.split(',').find_map(|f| f.strip_prefix(name)?.strip_prefix(':').map(String::from))
-}
-
 fn setting<T: Copy>(all: &[(T, &str)], name: PCWSTR) -> T {
     all.get(shell::get_setting(name, 0) as usize).unwrap_or(&all[0]).0
 }
@@ -1777,9 +1755,6 @@ fn post(hwnd: HWND, msg: u32) {
 
 /// Windows-Einstellung "Animationseffekte" (Barrierefreiheit) beachten.
 fn animations() -> bool {
-    if probe("nf") {
-        return false;
-    }
     let mut on = BOOL(1);
     unsafe {
         let p = Some(&mut on as *mut _ as *mut core::ffi::c_void);
@@ -1933,8 +1908,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             return LRESULT(0);
         }
         // Acryl auch dann behalten, wenn ein anderes Fenster aktiv ist.
-        WM_NCACTIVATE if probe("nca") => return LRESULT(1),
-        WM_NCPAINT if probe("ncp") => return LRESULT(0),
         WM_NCACTIVATE => return DefWindowProcW(hwnd, msg, WPARAM(1), LPARAM(-1)),
         _ if p.is_null() => return DefWindowProcW(hwnd, msg, w, l),
         WM_FULLSCREEN => {
@@ -2081,7 +2054,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 SetTimer(Some(hwnd), QUIT, 300, None);
             }
         }
-        WM_PROBE => app.command(CMD_BACK + w.0),
         WM_CLOSE | WM_DONE => {
             log(|| "Ende".into());
             app.save();
@@ -2209,32 +2181,14 @@ fn run() -> Result<()> {
         RegisterClassExW(&wc);
         let title = HSTRING::from("Flick");
         let hwnd = CreateWindowExW(
-            WS_EX_APPWINDOW | if probe("rd") { WINDOW_EX_STYLE(0) } else { WS_EX_NOREDIRECTIONBITMAP } | if probe("ly") { WS_EX_LAYERED } else { WINDOW_EX_STYLE(0) }, w!("FlickViewer"), &title,
-            WS_POPUP | if probe("nt") { WINDOW_STYLE(0) } else { WS_THICKFRAME } | WS_MINIMIZEBOX | WS_MAXIMIZEBOX, r.left, r.top, w, h, None, None, Some(inst), None,
+            WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP, w!("FlickViewer"), &title,
+            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX, r.left, r.top, w, h, None, None, Some(inst), None,
         )?;
         let _ = cache.hwnd.set(hwnd.0 as usize);
         let hw = hwnd.0 as usize;
         load_list(hw, 0, first.path.clone(), sort, desc, origin);
-        if !probe("ni") {
-            backdrop::init(hwnd);
-        }
-        if !probe("nr") {
-            backdrop::round_corners(hwnd, true);
-        }
-        backdrop::probes(hwnd);
-        if probe("ly") {
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-        }
-        if let Some(v) = probe_val("sw") {
-            let h = hwnd.0 as usize;
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(400));
-                for c in v.chars() {
-                    std::thread::sleep(Duration::from_millis(150));
-                    let _ = PostMessageW(Some(HWND(h as _)), WM_PROBE, WPARAM(c as usize - 48), LPARAM(0));
-                }
-            });
-        }
+        backdrop::init(hwnd);
+        backdrop::round_corners(hwnd, true);
 
         let (mut dx, mut dy) = (96, 96);
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
@@ -2243,7 +2197,7 @@ fn run() -> Result<()> {
         let list = Arc::new(vec![first.clone()]);
         let back = setting(&BACKDROPS, w!("Background"));
         let mut acrylic = None;
-        backdrop::apply(hwnd, back, &mut acrylic);
+        backdrop::apply(hwnd, if back == Backdrop::Layered { Backdrop::Transparent } else { back }, &mut acrylic);
         let now = Instant::now();
         let app = Box::leak(Box::new(App {
             hwnd,
@@ -2346,8 +2300,13 @@ fn run() -> Result<()> {
                     visible = true;
                     let max = shell::get_setting(w!("Maximized"), 0) != 0;
                     let _ = ShowWindow(hwnd, if max { SW_SHOWMAXIMIZED } else { SW_SHOW });
-                    if !probe("sfg") {
-                        let _ = SetForegroundWindow(hwnd);
+                    let _ = SetForegroundWindow(hwnd);
+                    if back == Backdrop::Layered {
+                        // Das Fenster muss einmal ohne die Ebene sichtbar gewesen sein (hier noch bei Deckkraft 0),
+                        // sonst bleibt der Hintergrund nach einem Wechsel im Menue dunkel.
+                        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+                        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+                        backdrop::apply(hwnd, back, &mut (*app).acrylic);
                     }
                     if (*app).opacity < 1.0 {
                         (*app).start_fade(false);

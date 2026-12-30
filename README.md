@@ -42,7 +42,7 @@ Standard ist das Aufnahmedatum, neueste zuerst. Es kommt aus den Dateien selbst 
 
 ## Hintergrund
 
-Acryl, Transparent oder Schwarz. „Acryl (Windows-Komposition)“ ist eine zweite Umsetzung über die offizielle Windows-Schnittstelle. Windows schaltet Acryl ab, wenn die Transparenzeffekte ausgeschaltet sind oder der Energiesparmodus läuft.
+Acryl, Transparent oder Schwarz. „Acryl stark“ zeichnet noch weicher und nutzt die offizielle Windows-Schnittstelle. Windows schaltet Acryl ab, wenn die Transparenzeffekte ausgeschaltet sind oder der Energiesparmodus läuft.
 
 ## Einrichten
 
