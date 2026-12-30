@@ -40,6 +40,7 @@ const TABLE: &[(&str, &str)] = &[
     ("Acryl", "Acrylic"),
     ("Transparent", "Transparent"),
     ("Schwarz", "Black"),
+    ("Acryl (bisherige Methode)", "Acrylic (previous method)"),
     ("Tastenbelegung …", "Key bindings …"),
     ("Im Explorer anzeigen", "Show in Explorer"),
     // Aktionen

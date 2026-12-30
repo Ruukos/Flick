@@ -175,6 +175,7 @@ struct App {
     sort: SortKey,
     desc: bool,
     backdrop: Backdrop,
+    acrylic: Option<backdrop::Layer>,
     full: bool,
     restore: RECT,
     tracking: bool,
@@ -1113,9 +1114,8 @@ impl App {
     }
 
     fn set_opacity(&mut self, o: f32) {
-        // Den Weichzeichner kann Windows nur schalten. Auf halber Strecke faellt der Wechsel nicht auf.
-        if self.backdrop == Backdrop::Acrylic && (self.opacity >= 0.5) != (o >= 0.5) {
-            backdrop::blur(self.hwnd, o >= 0.5);
+        if let Some(l) = &self.acrylic {
+            l.set_opacity(o);
         }
         self.opacity = o;
         self.gfx.set_opacity(o);
@@ -1487,7 +1487,7 @@ impl App {
             }
             c if (CMD_BACK..CMD_BACK + BACKDROPS.len()).contains(&c) => {
                 self.backdrop = BACKDROPS[c - CMD_BACK].0;
-                backdrop::apply(self.hwnd, self.backdrop);
+                backdrop::apply(self.hwnd, self.backdrop, &mut self.acrylic);
             }
             c if (CMD_STRIP..CMD_STRIP + MODES.len()).contains(&c) => {
                 self.strip.mode = MODES[c - CMD_STRIP].0;
@@ -2201,7 +2201,8 @@ fn run() -> Result<()> {
         let gfx = Gfx::new(cache, hwnd, w as u32, h as u32, dpi)?;
         let list = Arc::new(vec![first.clone()]);
         let back = setting(&BACKDROPS, w!("Backdrop"));
-        backdrop::apply(hwnd, back);
+        let mut acrylic = None;
+        backdrop::apply(hwnd, back, &mut acrylic);
         let now = Instant::now();
         let app = Box::leak(Box::new(App {
             hwnd,
@@ -2246,6 +2247,7 @@ fn run() -> Result<()> {
             sort,
             desc,
             backdrop: back,
+            acrylic,
             full: false,
             restore: r,
             tracking: false,

@@ -2,27 +2,41 @@
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
+use windows::Foundation::{IPropertyValue, PropertyValue};
+use windows::Graphics::Effects::*;
+use windows::System::DispatcherQueueController;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::System::WinRT::Composition::*;
+use windows::Win32::System::WinRT::Graphics::Direct2D::*;
+use windows::Win32::System::WinRT::*;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::*;
+use windows_numerics::Vector2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Backdrop {
     Acrylic,
     Transparent,
     Black,
+    /// Acryl ueber die undokumentierte Schnittstelle, Standard bis 0.7.0.
+    Classic,
 }
 
-pub const BACKDROPS: [(Backdrop, &str); 3] =
+pub const BACKDROPS: [(Backdrop, &str); 4] =
     [
         (Backdrop::Acrylic, "Acryl"),
         (Backdrop::Transparent, "Transparent"),
         (Backdrop::Black, "Schwarz"),
+        (Backdrop::Classic, "Acryl (bisherige Methode)"),
     ];
 
 impl Backdrop {
     /// Toenung ueber dem, was Windows hinter dem Fenster zeigt.
     pub fn tint(self) -> [f32; 4] {
         match self {
-            Backdrop::Acrylic => [0.06, 0.06, 0.06, 0.30],
+            Backdrop::Acrylic | Backdrop::Classic => [0.06, 0.06, 0.06, 0.30],
             Backdrop::Transparent => [0.0, 0.0, 0.0, 0.40],
             Backdrop::Black => [0.0, 0.0, 0.0, 1.0],
         }
@@ -48,18 +62,156 @@ pub fn round_corners(hwnd: HWND, on: bool) {
     }
 }
 
-/// Das offizielle DWMWA_SYSTEMBACKDROP_TYPE bleibt hinter DirectComposition-Inhalten unsichtbar
-/// (auf Windows 11 ausprobiert). SetWindowCompositionAttribute funktioniert dort.
-pub fn apply(hwnd: HWND, b: Backdrop) {
-    let ok = blur(hwnd, b == Backdrop::Acrylic);
-    crate::log(|| format!("Hintergrund {b:?}, uebernommen: {ok}"));
+/// Acryl kommt aus der offiziellen Schnittstelle Windows.UI.Composition und liegt als eigene Ebene
+/// hinter dem Bild. Klappt das nicht, springt der alte, undokumentierte Weg ein.
+/// DWMWA_SYSTEMBACKDROP_TYPE bleibt hinter DirectComposition-Inhalten unsichtbar (auf Windows 11 ausprobiert).
+pub fn apply(hwnd: HWND, b: Backdrop, layer: &mut Option<Layer>) {
+    let new = b == Backdrop::Acrylic;
+    if new && layer.is_none() {
+        match Layer::new(hwnd) {
+            Ok(l) => *layer = Some(l),
+            Err(e) => crate::log(|| format!("Acryl-Ebene nicht verfuegbar: {e}")),
+        }
+    }
+    if let Some(l) = layer {
+        let _ = l.visual.SetIsVisible(new);
+    }
+    let old = b == Backdrop::Classic || (new && layer.is_none());
+    let ok = unsafe { accent(hwnd, old) };
+    crate::log(|| format!("Hintergrund {b:?}, Ebene: {}, alter Weg: {old} ({ok})", new && layer.is_some()));
 }
 
-/// Weichzeichner hinter dem Fenster an oder aus.
-pub fn blur(hwnd: HWND, on: bool) -> bool {
-    unsafe { accent(hwnd, on) }
+/// Die Acryl-Ebene. Die Felder halten die Verbindung zum Fenster.
+pub struct Layer {
+    visual: SpriteVisual,
+    _target: DesktopWindowTarget,
+    _compositor: Compositor,
+    _queue: DispatcherQueueController,
 }
 
+impl Layer {
+    fn new(hwnd: HWND) -> Result<Layer> {
+        unsafe {
+            attr(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, 1)?;
+            let queue = dispatcher_queue()?;
+            let compositor = Compositor::new()?;
+            // false: hinter dem eigentlichen Inhalt, der sein eigenes Ziel davor hat.
+            let target = compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, false)?;
+            let visual = compositor.CreateSpriteVisual()?;
+            visual.SetRelativeSizeAdjustment(Vector2 { x: 1.0, y: 1.0 })?;
+            let host = compositor.CreateHostBackdropBrush()?;
+            match blurred(&compositor, &host) {
+                Ok(b) => visual.SetBrush(&b)?,
+                Err(e) => {
+                    crate::log(|| format!("Acryl ohne zusaetzliche Unschaerfe: {e}"));
+                    visual.SetBrush(&host)?;
+                }
+            }
+            target.SetRoot(&visual)?;
+            crate::log(|| "Acryl-Ebene bereit".into());
+            Ok(Layer { visual, _target: target, _compositor: compositor, _queue: queue })
+        }
+    }
+
+    pub fn set_opacity(&self, o: f32) {
+        let _ = self.visual.SetOpacity(o);
+    }
+}
+
+/// Der Compositor braucht eine Warteschlange auf diesem Thread. Zur Laufzeit geladen,
+/// damit das Programm auch ohne coremessaging.dll startet.
+unsafe fn dispatcher_queue() -> Result<DispatcherQueueController> {
+    let dll = LoadLibraryExW(w!("coremessaging.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
+    let f = GetProcAddress(dll, s!("CreateDispatcherQueueController")).ok_or(Error::from(E_NOTIMPL))?;
+    let f: extern "system" fn(DispatcherQueueOptions, *mut *mut core::ffi::c_void) -> HRESULT = std::mem::transmute(f);
+    let o = DispatcherQueueOptions {
+        dwSize: size_of::<DispatcherQueueOptions>() as u32,
+        threadType: DQTYPE_THREAD_CURRENT,
+        apartmentType: DQTAT_COM_NONE,
+    };
+    let mut p = std::ptr::null_mut();
+    f(o, &mut p).ok()?;
+    Ok(DispatcherQueueController::from_raw(p))
+}
+
+/// Hintergrund stark weichgezeichnet (Radius wie beim Acryl von Windows 11), auf dunklem Grund,
+/// falls Windows die Transparenz abgeschaltet hat.
+fn blurred(c: &Compositor, host: &CompositionBackdropBrush) -> Result<CompositionEffectBrush> {
+    let name = HSTRING::from("Hinten");
+    let src: IGraphicsEffectSource = CompositionEffectSourceParameter::Create(&name)?.cast()?;
+    let floor = effect(CLSID_D2D1Flood, vec![Prop::Color([0.17, 0.17, 0.17, 1.0])], vec![])?;
+    let both = effect(CLSID_D2D1Composite, vec![Prop::Int(D2D1_COMPOSITE_MODE_SOURCE_OVER.0 as u32)], vec![floor.cast()?, src])?;
+    let blur = effect(
+        CLSID_D2D1GaussianBlur,
+        vec![
+            Prop::Num(30.0),
+            Prop::Int(D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32),
+            Prop::Int(D2D1_BORDER_MODE_HARD.0 as u32),
+        ],
+        vec![both.cast()?],
+    )?;
+    let brush = c.CreateEffectFactory(&blur)?.CreateBrush()?;
+    brush.SetSourceParameter(&name, host)?;
+    Ok(brush)
+}
+
+enum Prop {
+    Num(f32),
+    Int(u32),
+    Color([f32; 4]),
+}
+
+/// Beschreibt dem Compositor einen Direct2D-Effekt.
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct Effect {
+    id: GUID,
+    props: Vec<Prop>,
+    inputs: Vec<AgileReference<IGraphicsEffectSource>>,
+}
+
+fn effect(id: GUID, props: Vec<Prop>, inputs: Vec<IGraphicsEffectSource>) -> Result<IGraphicsEffect> {
+    let inputs = inputs.iter().map(AgileReference::new).collect::<Result<_>>()?;
+    Ok(Effect { id, props, inputs }.into())
+}
+
+impl IGraphicsEffect_Impl for Effect_Impl {
+    fn Name(&self) -> Result<HSTRING> {
+        Ok(HSTRING::new())
+    }
+    fn SetName(&self, _: &HSTRING) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectSource_Impl for Effect_Impl {}
+
+impl IGraphicsEffectD2D1Interop_Impl for Effect_Impl {
+    fn GetEffectId(&self) -> Result<GUID> {
+        Ok(self.id)
+    }
+    fn GetNamedPropertyMapping(&self, _: &PCWSTR, _: *mut u32, _: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING) -> Result<()> {
+        Err(E_INVALIDARG.into())
+    }
+    fn GetPropertyCount(&self) -> Result<u32> {
+        Ok(self.props.len() as u32)
+    }
+    fn GetProperty(&self, i: u32) -> Result<IPropertyValue> {
+        match self.props.get(i as usize).ok_or(Error::from(E_INVALIDARG))? {
+            Prop::Num(v) => PropertyValue::CreateSingle(*v)?,
+            Prop::Int(v) => PropertyValue::CreateUInt32(*v)?,
+            Prop::Color(v) => PropertyValue::CreateSingleArray(v)?,
+        }
+        .cast()
+    }
+    fn GetSource(&self, i: u32) -> Result<IGraphicsEffectSource> {
+        self.inputs.get(i as usize).ok_or(Error::from(E_INVALIDARG))?.resolve()
+    }
+    fn GetSourceCount(&self) -> Result<u32> {
+        Ok(self.inputs.len() as u32)
+    }
+}
+
+/// Alter Weg ohne offizielle Dokumentation. Wird nur beim Wechsel gesetzt, nie waehrend der Blende.
 unsafe fn accent(hwnd: HWND, on: bool) -> bool {
     #[repr(C)]
     struct Policy {
@@ -79,4 +231,23 @@ unsafe fn accent(hwnd: HWND, on: bool) -> bool {
     let f: extern "system" fn(HWND, *mut Data) -> BOOL = std::mem::transmute(f);
     let mut p = Policy { state: if on { 4 } else { 0 }, flags: 0, color: 0x0100_0000, anim: 0 };
     f(hwnd, &mut Data { attr: 19, data: &mut p, size: size_of::<Policy>() }).as_bool()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::*;
+
+    // Verkettete Effekte brauchen RoGetAgileReference, das Wine nicht hat, Zahlenwerte PropertyValue.
+    #[test]
+    fn effekt_ist_lesbar() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let e = effect(CLSID_D2D1GaussianBlur, vec![Prop::Num(30.0), Prop::Int(1)], vec![]).unwrap();
+            let e: IGraphicsEffectD2D1Interop = e.cast().unwrap();
+            assert_eq!(e.GetEffectId().unwrap(), CLSID_D2D1GaussianBlur);
+            assert_eq!((e.GetPropertyCount().unwrap(), e.GetSourceCount().unwrap()), (2, 0));
+            assert!(e.GetSource(0).is_err() && e.GetProperty(2).is_err());
+        }
+    }
 }
