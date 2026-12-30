@@ -48,7 +48,7 @@ pub const SORTS: [(SortKey, &str); 6] = [
 
 const IMAGES: &[&str] = &[
     "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "dib", "webp", "tif", "tiff", "ico", "heic", "heif", "hif",
-    "avif", "jxl", "jxr", "wdp", "dds",
+    "avif", "jxl", "jxr", "wdp", "hdp", "dds",
 ];
 const RAWS: &[&str] = &["dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "pef", "srw"];
 const VIDEOS: &[&str] = &[

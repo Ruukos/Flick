@@ -177,16 +177,18 @@ impl Thumbs {
         let disk = self.disk.get_or_init(|| Disk::start().map(Mutex::new)).as_ref();
         // Ohne Aenderungszeit (Liste noch nicht gelesen) waere der Schluessel falsch.
         let stamped = if it.mtime == 0 { crate::shell::item_now(it.path.clone()) } else { None };
-        let key = disk::key(stamped.as_ref().unwrap_or(it), self.size);
+        // Windows schneidet bei HDR-Bildern alles Helle ab, auch in seinen Vorschaubildern.
+        let own = it.path.extension().is_some_and(|e| ["jxr", "wdp", "hdp"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+        let key = disk::key(stamped.as_ref().unwrap_or(it), self.size + if own { 10_000 } else { 0 });
         if let Some(d) = disk {
             let hit = d.lock().unwrap().get(key);
             if let Some(px) = hit.and_then(|b| dec.unpack(&b, self.size).ok()) {
                 return (Ok(px), CACHE);
             }
         }
-        let (raw, from) = match unsafe { from_shell(&it.path, self.size) } {
-            Ok(r) => (Ok(r), "Windows"),
-            Err(_) => (dec.pixels(&it.path, it.kind, (self.size * 3, self.size * 3), false), "Original"),
+        let (raw, from) = match (!own).then(|| unsafe { from_shell(&it.path, self.size) }) {
+            Some(Ok(r)) => (Ok(r), "Windows"),
+            _ => (dec.pixels(&it.path, it.kind, (self.size * 3, self.size * 3), false), "Original"),
         };
         let px = raw.map(|r| square(&r, self.size));
         if let (Some(d), Ok(px)) = (disk, &px) {
@@ -276,7 +278,7 @@ unsafe fn from_shell(path: &Path, size: u32) -> Result<Raw> {
         px.chunks_exact_mut(4).for_each(|p| p[3] = 255);
     }
     let (w, h) = (w as u32, h as u32);
-    Ok(Raw { px, w, h, full_w: w, full_h: h, orient: 1, frames: vec![] })
+    Ok(Raw { px, w, h, full_w: w, full_h: h, orient: 1, frames: vec![], hdr: None })
 }
 
 /// Schneidet mittig ein Quadrat aus und verkleinert es per Flaechenmittelung.

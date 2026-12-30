@@ -66,6 +66,8 @@ Acrylic, Transparent or Black. "Strong acrylic" blurs more heavily and uses the 
 
 Flick uses the decoders built into Windows. JPEG, PNG, GIF (animated), BMP, TIFF, ICO, H.264, WMV and others always work. HEIC, HEVC, AV1, WebP, AVIF, JPEG XL and camera RAW need the matching extension from the Microsoft Store; many of them are preinstalled. Animated WebP only shows the first frame.
 
+HDR pictures in JPEG XR format (`.jxr`, for example HDR screenshots taken by Windows) are shown in real HDR when HDR is switched on for the monitor. On SDR monitors, in the gallery and with "Copy image" they are converted so that highlights keep their detail.
+
 ## Why it is fast
 
 - Decoding runs in parallel with window and GPU startup.

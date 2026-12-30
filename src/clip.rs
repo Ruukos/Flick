@@ -246,7 +246,7 @@ mod tests {
     fn dib_ist_aufrecht_und_deckend() {
         // 2x1: links rot, rechts halb durchsichtiges Schwarz (vormultipliziert)
         let px = vec![0, 0, 255, 255, 0, 0, 0, 128];
-        let raw = |orient| Raw { px: px.clone(), w: 2, h: 1, full_w: 2, full_h: 1, orient, frames: vec![] };
+        let raw = |orient| Raw { px: px.clone(), w: 2, h: 1, full_w: 2, full_h: 1, orient, frames: vec![], hdr: None };
         let b = dib(&raw(1));
         assert_eq!(b.len(), 40 + 8);
         assert_eq!(&b[40..46], [0, 0, 255, 127, 127, 127]);

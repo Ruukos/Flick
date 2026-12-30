@@ -1,5 +1,6 @@
 #![allow(non_upper_case_globals)]
 //! Bild-Dekodierung (WIC), Video-Standbild (Media Foundation), Upload auf die GPU.
+use crate::hdr;
 use crate::shell::{is_raw, Kind};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -34,6 +35,8 @@ pub struct Picture {
     /// EXIF-Orientierung 1..8, wird erst beim Zeichnen per Matrix angewendet.
     pub orient: u8,
     pub frames: Vec<Frame>,
+    /// Dasselbe Bild mit vollem Helligkeitsumfang und dessen hellster Wert.
+    pub hdr: Option<(ID3D11Texture2D, f32)>,
 }
 
 /// Dekodierte Pixel (BGRA, vormultipliziert) vor dem Upload.
@@ -45,6 +48,7 @@ pub struct Raw {
     pub full_h: u32,
     pub orient: u8,
     pub frames: Vec<Frame>,
+    pub hdr: Option<hdr::Halves>,
 }
 
 impl Picture {
@@ -52,7 +56,7 @@ impl Picture {
         self.w >= self.full_w.min(MAX_TEX) || self.h >= self.full_h.min(MAX_TEX)
     }
     pub fn bytes(&self) -> usize {
-        self.w as usize * self.h as usize * 4 * (1 + self.frames.len())
+        self.w as usize * self.h as usize * 4 * (1 + self.frames.len() + if self.hdr.is_some() { 2 } else { 0 })
     }
 }
 
@@ -94,7 +98,14 @@ impl Decoder {
     pub fn load(&self, path: &Path, kind: Kind, screen: (u32, u32), full: bool) -> Result<Picture> {
         let r = self.pixels(path, kind, screen, full)?;
         let tex = self.upload(&r.px, r.w, r.h)?;
-        Ok(Picture { tex, w: r.w, h: r.h, full_w: r.full_w, full_h: r.full_h, orient: r.orient, frames: r.frames })
+        let hdr = match &r.hdr {
+            Some(h) => {
+                let px = unsafe { std::slice::from_raw_parts(h.px.as_ptr() as *const u8, h.px.len() * 2) };
+                Some((self.texture(px, r.w, r.h, DXGI_FORMAT_R16G16B16A16_FLOAT, 8)?, h.peak))
+            }
+            None => None,
+        };
+        Ok(Picture { tex, w: r.w, h: r.h, full_w: r.full_w, full_h: r.full_h, orient: r.orient, frames: r.frames, hdr })
     }
 
     pub fn pixels(&self, path: &Path, kind: Kind, screen: (u32, u32), full: bool) -> Result<Raw> {
@@ -105,6 +116,10 @@ impl Decoder {
     }
 
     pub fn upload(&self, px: &[u8], w: u32, h: u32) -> Result<ID3D11Texture2D> {
+        self.texture(px, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 4)
+    }
+
+    fn texture(&self, px: &[u8], w: u32, h: u32, format: DXGI_FORMAT, bytes: u32) -> Result<ID3D11Texture2D> {
         // Das Dekodieren laeuft schon, waehrend der Hauptthread noch die GPU initialisiert.
         let dev = self.dev.wait();
         let desc = D3D11_TEXTURE2D_DESC {
@@ -112,13 +127,13 @@ impl Decoder {
             Height: h,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             ..Default::default()
         };
-        let init = D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as _, SysMemPitch: w * 4, SysMemSlicePitch: 0 };
+        let init = D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as _, SysMemPitch: w * bytes, SysMemSlicePitch: 0 };
         let mut t = None;
         unsafe { dev.CreateTexture2D(&desc, Some(&init), Some(&mut t))? };
         t.ok_or_else(|| E_FAIL.into())
@@ -226,6 +241,19 @@ impl Decoder {
                 fit_down(w, h, orient, screen)
             };
 
+            // HDR: Windows wuerde alles ueber Weiss abschneiden.
+            if container == GUID_ContainerFormatWmp {
+                if let Some(l) = hdr::Layout::of(&frame.GetPixelFormat()?) {
+                    let stride = w * l.bytes() as u32;
+                    let mut buf = vec![0u8; stride as usize * h as usize];
+                    src.CopyPixels(std::ptr::null(), stride, &mut buf)?;
+                    let hdr = hdr::read(&buf, l, (w, h), target);
+                    drop(buf);
+                    let (w, h) = target;
+                    return Ok(Raw { px: hdr::to_sdr(&hdr, w), w, h, full_w, full_h, orient, frames: vec![], hdr: Some(hdr) });
+                }
+            }
+
             // JPEG kann beim Entpacken direkt auf 1/2, 1/4, 1/8 verkleinern (DCT).
             if container == GUID_ContainerFormatJpeg && target.0 * 2 <= w {
                 if let Some(s) = self.jpeg_scaled(&frame, target) {
@@ -251,7 +279,7 @@ impl Decoder {
             let (w, h) = target;
             let mut px = vec![0u8; w as usize * h as usize * 4];
             conv.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
-            Ok(Raw { px, w, h, full_w, full_h, orient, frames: vec![] })
+            Ok(Raw { px, w, h, full_w, full_h, orient, frames: vec![], hdr: None })
         }
     }
 
@@ -392,7 +420,7 @@ impl Decoder {
         }
         let f0 = frames.first().ok_or(Error::from(E_FAIL))?;
         let px = f0.pixels.clone();
-        Ok(Raw { px, w, h, full_w: w, full_h: h, orient: 1, frames })
+        Ok(Raw { px, w, h, full_w: w, full_h: h, orient: 1, frames, hdr: None })
     }
 
     /// Erstes Bild eines Videos, damit beim Scrollen sofort etwas zu sehen ist.
@@ -486,7 +514,7 @@ impl Decoder {
                 sc.CopyPixels(std::ptr::null(), tw * 4, &mut px)?;
                 px.chunks_exact_mut(4).for_each(|p| p[3] = 255);
             }
-            Ok(Raw { px, w: tw, h: th, full_w: fw, full_h: fh, orient, frames: vec![] })
+            Ok(Raw { px, w: tw, h: th, full_w: fw, full_h: fh, orient, frames: vec![], hdr: None })
         }
     }
 }

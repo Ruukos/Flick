@@ -8,6 +8,7 @@ mod dates;
 mod decode;
 mod disk;
 mod folders;
+mod hdr;
 mod info;
 mod keys;
 mod lang;
@@ -211,6 +212,11 @@ struct App {
     desc: bool,
     backdrop: Backdrop,
     acrylic: Option<backdrop::Layer>,
+    hdr: Option<hdr::Layer>,
+    /// Zuletzt geprueft: Monitor und ob er HDR zeigt.
+    hdr_monitor: Option<(HMONITOR, bool)>,
+    /// Die HDR-Ebene liess sich nicht anlegen, dann bleibt es bei der Umrechnung.
+    hdr_broken: bool,
     full: bool,
     restore: RECT,
     tracking: bool,
@@ -778,8 +784,45 @@ impl App {
         self.dirty = true;
     }
 
+    /// Kann die Ebene mit vollem Helligkeitsumfang benutzt werden?
+    fn hdr_ready(&mut self) -> bool {
+        if self.gfx.dcomp.is_none() || self.hdr_broken {
+            return false;
+        }
+        let m = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+        match self.hdr_monitor {
+            Some((known, on)) if known == m => on,
+            _ => {
+                let on = hdr::monitor_on(m);
+                self.hdr_monitor = Some((m, on));
+                on
+            }
+        }
+    }
+
+    /// Zeichnet das Bild in die HDR-Ebene. Liefert false, wenn die normale Darstellung einspringen muss.
+    fn show_hdr(&mut self, tex: &ID3D11Texture2D, look: hdr::Look) -> bool {
+        let size = (self.size.0 as u32, self.size.1 as u32);
+        let mut go = || -> Result<()> {
+            if self.hdr.is_none() {
+                let dcomp = self.gfx.dcomp.as_ref().ok_or(Error::from(E_FAIL))?;
+                self.hdr = Some(hdr::Layer::new(&self.gfx.dev, &self.gfx.d2d, dcomp, size)?);
+            }
+            self.hdr.as_mut().map_or(Ok(()), |l| l.show(tex, size, look))
+        };
+        if let Err(e) = go() {
+            log(|| format!("HDR-Ebene: {e}"));
+            self.hdr = None;
+            self.hdr_broken = true;
+        }
+        self.hdr.is_some()
+    }
+
     fn render(&mut self) -> Result<()> {
         self.dirty = false;
+        let bright = self.shown.as_ref().filter(|_| self.vsurf.is_none()).and_then(|s| s.pic.hdr.as_ref()).map(|h| h.0.clone());
+        let bright = bright.filter(|_| self.hdr_ready());
+        let mut in_hdr = false;
         let d = self.gfx.d2d.clone();
         unsafe {
             d.BeginDraw();
@@ -830,14 +873,15 @@ impl App {
                     8 => (0.0, -1.0, 1.0, 0.0),
                     _ => (1.0, 0.0, 0.0, 1.0),
                 };
-                d.SetTransform(&Matrix3x2 {
+                let at = Matrix3x2 {
                     m11: m11 * sx,
                     m12: m12 * sx,
                     m21: m21 * sy,
                     m22: m22 * sy,
                     m31: x,
                     m32: y,
-                });
+                };
+                d.SetTransform(&at);
                 let exact = !moving && (sx - 1.0).abs() < 1e-3 && (sy - 1.0).abs() < 1e-3;
                 let mode = if exact || sx >= 3.0 {
                     D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
@@ -856,7 +900,18 @@ impl App {
                 } else {
                     self.appear = None;
                 }
-                d.DrawBitmap(&bmp, Some(&r), 1.0 - (1.0 - k).powi(3), mode, None, None);
+                let o = 1.0 - (1.0 - k).powi(3);
+                in_hdr = bright.is_some_and(|t| self.show_hdr(&t, hdr::Look { at, opacity: o * self.opacity, mode }));
+                if in_hdr {
+                    // Loch in der Oberflaeche, dahinter liegt das Bild.
+                    let b = &self.gfx.brush;
+                    b.SetColor(&rgba(0.0, 0.0, 0.0, 0.0));
+                    d.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                    d.FillRectangle(&r, b);
+                    d.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                } else {
+                    d.DrawBitmap(&bmp, Some(&r), o, mode, None, None);
+                }
                 d.SetTransform(&Matrix3x2::identity());
             } else {
                 self.blank = true;
@@ -901,6 +956,10 @@ impl App {
             }
             d.EndDraw(None, None)?;
             self.gfx.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+        }
+        if !in_hdr {
+            // Erst jetzt deckt die Oberflaeche wieder alles ab.
+            self.hdr = None;
         }
         if !self.first_present {
             self.first_present = true;
@@ -955,6 +1014,9 @@ impl App {
         let ours = self.vsurf.is_some() || self.shown.as_ref().is_some_and(|s| s.path == self.path);
         if let Some((w, h, _, video)) = self.content().filter(|_| ours) {
             v.push(info::pixels(w, h, video));
+        }
+        if let Some((_, peak)) = self.shown.as_ref().filter(|s| s.path == self.path).and_then(|s| s.pic.hdr.as_ref()) {
+            v.push(info::brightness(*peak, self.hdr.is_some()));
         }
         if let Some(i) = self.info.as_ref().filter(|i| i.path == self.path) {
             v.extend(i.lines.iter().cloned());
@@ -2564,6 +2626,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             let _ = ValidateRect(Some(hwnd), None);
             app.dirty = true;
         }
+        // Auch das Ein- und Ausschalten von HDR kommt hier an.
+        WM_DISPLAYCHANGE => {
+            app.hdr_monitor = None;
+            app.dirty = true;
+        }
         WM_READY => app.pull(),
         WM_MEDIA => app.media_event(w.0, l.0 as i32, (l.0 >> 32) as u32),
         WM_LIST => {
@@ -2775,6 +2842,9 @@ fn run() -> Result<()> {
             thumb_range: 0..0,
             left: None,
             opening: None,
+            hdr: None,
+            hdr_monitor: None,
+            hdr_broken: false,
             info: None,
             info_busy: false,
             title: Title::new(shell::get_setting(w!("ShowName"), 1) != 0),

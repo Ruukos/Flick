@@ -86,6 +86,12 @@ pub fn pixels(w: f32, h: f32, video: bool) -> Line {
     (tr("Auflösung"), format!("{} × {}{more}", w.round(), h.round()))
 }
 
+/// "bis 1000 cd/m²" und ob der Monitor das gerade zeigt.
+pub fn brightness(peak: f32, shown: bool) -> Line {
+    let how = if shown { tr("in HDR gezeigt") } else { tr("für SDR umgerechnet") };
+    ("HDR", format!("{} {} cd/m²  ({how})", tr("bis"), num((peak * crate::hdr::NITS) as f64, 0)))
+}
+
 fn video(path: &Path, bytes: u64, v: &mut Vec<Line>) {
     ensure_mf();
     let w = wide(path);
