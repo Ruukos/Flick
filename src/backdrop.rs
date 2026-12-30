@@ -89,26 +89,68 @@ pub fn round_corners(hwnd: HWND, on: bool) {
     }
 }
 
-/// DWMWA_SYSTEMBACKDROP_TYPE bleibt hinter DirectComposition-Inhalten unsichtbar (auf Windows 11 ausprobiert).
+/// Ohne Accent legt Windows 11 (26H2 gemessen) eine deckende dunkle Flaeche hinter das Fenster, und
+/// DWMWA_SYSTEMBACKDROP_TYPE bleibt hinter DirectComposition-Inhalten unsichtbar. Deshalb hat das
+/// Fenster immer einen Accent: Weichzeichner oder voll durchsichtig, nie "aus".
 pub fn apply(hwnd: HWND, b: Backdrop, layer: &mut Option<Layer>) {
+    let state = if b == Backdrop::Acrylic { Accent::Blur } else { Accent::Clear };
     if b != Backdrop::Layered {
-        // Ebene ganz abbauen, damit die anderen Hintergruende ein unberuehrtes Fenster haben.
-        if layer.take().is_some() {
-            let _ = unsafe { attr(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, 0) };
+        leave(hwnd, layer, state);
+    } else {
+        // Der Accent zuerst: Er nimmt sonst den Host-Hintergrund der Ebene wieder weg.
+        if !crate::probe("np") {
+            unsafe { accent(hwnd, Accent::Clear) };
         }
-    } else if layer.is_none() {
-        match Layer::new(hwnd) {
-            Ok(l) => *layer = Some(l),
-            Err(e) => crate::log(|| format!("Acryl-Ebene nicht verfuegbar: {e}")),
+        if layer.is_none() {
+            match Layer::new(hwnd) {
+                Ok(l) => *layer = Some(l),
+                Err(e) => {
+                    crate::log(|| format!("Acryl-Ebene nicht verfuegbar: {e}"));
+                    unsafe { accent(hwnd, Accent::Blur) };
+                }
+            }
+        }
+        if let Some(l) = layer {
+            let _ = l.visual.SetIsVisible(true);
+            let _ = unsafe { attr(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, 1) };
         }
     }
-    let old = b == Backdrop::Acrylic || (b == Backdrop::Layered && layer.is_none());
-    let ok = unsafe { accent(hwnd, old) };
-    if layer.is_some() {
-        // Das Abschalten des Accents nimmt auch den Host-Hintergrund weg, danach also neu anfordern.
-        let _ = unsafe { attr(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, 1) };
+    crate::log(|| format!("Hintergrund {b:?}, Ebene: {}", layer.is_some()));
+}
+
+fn leave(hwnd: HWND, layer: &mut Option<Layer>, state: Accent) {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let had = layer.is_some();
+    unsafe {
+        if !had {
+            accent(hwnd, state);
+        } else if crate::probe("v1") {
+            accent(hwnd, state);
+            layer.take();
+        } else if crate::probe("v2") {
+            layer.take();
+            accent(hwnd, state);
+        } else if crate::probe("v3") {
+            layer.take();
+            let _ = attr(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, 0);
+            accent(hwnd, Accent::Off);
+            accent(hwnd, state);
+        } else if crate::probe("v4") {
+            if let Some(l) = layer {
+                let _ = l.visual.SetIsVisible(false);
+            }
+            accent(hwnd, state);
+        } else if crate::probe("v5") {
+            layer.take();
+            let _ = attr(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, 0);
+            accent(hwnd, state);
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        } else {
+            layer.take();
+            let _ = attr(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, 0);
+            accent(hwnd, state);
+        }
     }
-    crate::log(|| format!("Hintergrund {b:?}, Ebene: {}, Accent: {old} ({ok})", layer.is_some()));
 }
 
 /// Die Acryl-Ebene. Die Felder halten die Verbindung zum Fenster.
@@ -128,7 +170,6 @@ impl Drop for Layer {
 impl Layer {
     fn new(hwnd: HWND) -> Result<Layer> {
         unsafe {
-            attr(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, 1)?;
             dispatcher_queue()?;
             let compositor = Compositor::new()?;
             // false: hinter dem eigentlichen Inhalt, der sein eigenes Ziel davor hat.
@@ -252,11 +293,18 @@ impl IGraphicsEffectD2D1Interop_Impl for Effect_Impl {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Accent {
+    #[allow(dead_code)]
+    Off,
+    /// ACCENT_ENABLE_TRANSPARENTGRADIENT mit eigener Farbe (Flag 2) und Deckkraft 0.
+    Clear,
+    /// ACCENT_ENABLE_ACRYLICBLURBEHIND.
+    Blur,
+}
+
 /// Ohne offizielle Dokumentation. Wird nur beim Wechsel gesetzt, nie waehrend der Blende.
-unsafe fn accent(hwnd: HWND, on: bool) -> bool {
-    if !on && crate::probe("na") {
-        return false;
-    }
+unsafe fn accent(hwnd: HWND, a: Accent) -> bool {
     #[repr(C)]
     struct Policy {
         state: u32,
@@ -273,12 +321,12 @@ unsafe fn accent(hwnd: HWND, on: bool) -> bool {
     let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else { return false };
     let Some(f) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) else { return false };
     let f: extern "system" fn(HWND, *mut Data) -> BOOL = std::mem::transmute(f);
-    let mut p = Policy { state: if on { 4 } else { 0 }, flags: 0, color: 0x0100_0000, anim: 0 };
-    // acc:Zustand.Flags.Farbe
-    if let (false, Some(v)) = (on, crate::probe_val("acc")) {
-        let v: Vec<u32> = v.split('.').map(|x| u32::from_str_radix(x, 16).unwrap_or(0)).collect();
-        (p.state, p.flags, p.color) = (v[0], v[1], v[2]);
-    }
+    let (state, flags, color) = match a {
+        Accent::Off => (0, 0, 0),
+        Accent::Clear => (2, 2, 0),
+        Accent::Blur => (4, 0, 0x0100_0000),
+    };
+    let mut p = Policy { state, flags, color, anim: 0 };
     f(hwnd, &mut Data { attr: 19, data: &mut p, size: size_of::<Policy>() }).as_bool()
 }
 
