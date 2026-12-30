@@ -113,6 +113,8 @@ enum Drag {
     Pan(i32, i32),
     Seek,
     Volume,
+    /// Fensterknopf gedrueckt, zaehlt erst beim Loslassen darauf.
+    Button(usize),
 }
 
 struct App {
@@ -167,6 +169,11 @@ struct App {
     fling: (i32, Instant, f32),
     /// Klickpunkt des Mittelklick-Scrollens.
     auto: Option<(i32, i32)>,
+    /// Einblendung der Fensterknoepfe 0..1.
+    buttons: f32,
+    buttons_at: Instant,
+    /// Beim Minimieren angehalten, laeuft beim Wiederherstellen weiter.
+    parked: bool,
 }
 
 fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
@@ -686,6 +693,9 @@ impl App {
             if self.strip.free() {
                 self.label(&d, &self.scrub_text(), self.size.1 - self.strip_h() - 24.0 * self.dpi)?;
             }
+            if self.buttons > 0.0 {
+                self.draw_buttons(&d);
+            }
             if self.bar {
                 self.draw_volume(&d)?;
                 self.draw_bar(&d);
@@ -1055,6 +1065,121 @@ impl App {
         }
     }
 
+    // ---------- Fensterknoepfe ----------
+
+    /// Ist die Maus in der Naehe der oberen rechten Ecke?
+    fn near_buttons(&self) -> bool {
+        let (x, y) = (self.mouse.0 as f32, self.mouse.1 as f32);
+        !self.cursor_hidden
+            && matches!(self.drag, Drag::None | Drag::Button(_))
+            && self.auto.is_none()
+            && x >= self.size.0 - 260.0 * self.dpi
+            && y >= 0.0
+            && y <= 110.0 * self.dpi
+    }
+
+    /// 0 = Minimieren, 1 = Maximieren, 2 = Schliessen. Die Flaeche reicht bis in die Fensterecke.
+    fn button_at(&self, x: i32, y: i32) -> Option<usize> {
+        let k = self.dpi;
+        let left = self.size.0 - (3.0 * BTN_W + BTN_M) * k;
+        if !self.near_buttons() || x < left as i32 || y < 0 || y as f32 > (BTN_H + BTN_M + 3.0) * k {
+            return None;
+        }
+        Some((((x as f32 - left) / (BTN_W * k)) as usize).min(2))
+    }
+
+    fn press_button(&mut self, i: usize) {
+        let sys = |c: u32| unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_SYSCOMMAND, WPARAM(c as usize), LPARAM(0));
+        };
+        match i {
+            0 => sys(SC_MINIMIZE),
+            1 if self.full => post(self.hwnd, WM_FULLSCREEN),
+            1 if unsafe { IsZoomed(self.hwnd).as_bool() } => sys(SC_RESTORE),
+            1 => sys(SC_MAXIMIZE),
+            _ => close(self.hwnd),
+        }
+    }
+
+    /// Weiches Ein- und Ausblenden. Liefert true, solange sich etwas aendert.
+    fn step_buttons(&mut self) -> bool {
+        let goal = if self.near_buttons() { 1.0 } else { 0.0 };
+        let dt = self.buttons_at.elapsed().as_secs_f32().min(0.034);
+        self.buttons_at = Instant::now();
+        if self.buttons == goal {
+            return false;
+        }
+        self.buttons += (goal - self.buttons) * (1.0 - (-dt * 16.0).exp());
+        if (goal - self.buttons).abs() < 0.01 {
+            self.buttons = goal;
+        }
+        self.dirty = true;
+        true
+    }
+
+    unsafe fn draw_buttons(&self, d: &ID2D1DeviceContext) {
+        let (k, a, b) = (self.dpi, self.buttons, &self.gfx.brush);
+        let (l, t) = (self.size.0 - (3.0 * BTN_W + BTN_M) * k, BTN_M * k);
+        let round = |l: f32, w: f32| D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F { left: l, top: t, right: l + w * k, bottom: t + BTN_H * k },
+            radiusX: 8.0 * k,
+            radiusY: 8.0 * k,
+        };
+        b.SetColor(&rgba(0.08, 0.08, 0.08, 0.6 * a));
+        d.FillRoundedRectangle(&round(l, 3.0 * BTN_W), b);
+        if let Some(i) = self.button_at(self.mouse.0, self.mouse.1) {
+            let c = if i == 2 { rgba(0.77, 0.17, 0.11, a) } else { rgba(1.0, 1.0, 1.0, 0.18 * a) };
+            b.SetColor(&c);
+            d.FillRoundedRectangle(&round(l + i as f32 * BTN_W * k, BTN_W), b);
+        }
+        b.SetColor(&rgba(1.0, 1.0, 1.0, a));
+        let w = 1.2 * k;
+        let r = 5.0 * k;
+        let cy = (t + BTN_H * k / 2.0).round() + 0.5;
+        let cx = |i: f32| (l + (i + 0.5) * BTN_W * k).round() + 0.5;
+        let v = |x: f32, y: f32| Vector2 { x, y };
+        let x = cx(0.0);
+        d.DrawLine(v(x - r, cy), v(x + r, cy), b, w, None);
+        let x = cx(1.0);
+        if self.full || IsZoomed(self.hwnd).as_bool() {
+            // Zwei versetzte Rechtecke: wiederherstellen.
+            let o = 2.0 * k;
+            let rect = D2D_RECT_F { left: x - r, top: cy - r + o, right: x + r - o, bottom: cy + r };
+            d.DrawRectangle(&rect, b, w, None);
+            for (p, q) in [
+                (v(x - r + o, cy - r), v(x + r, cy - r)),
+                (v(x + r, cy - r), v(x + r, cy + r - o)),
+            ] {
+                d.DrawLine(p, q, b, w, None);
+            }
+        } else {
+            d.DrawRectangle(&D2D_RECT_F { left: x - r, top: cy - r, right: x + r, bottom: cy + r }, b, w, None);
+        }
+        let x = cx(2.0);
+        d.DrawLine(v(x - r, cy - r), v(x + r, cy + r), b, w, None);
+        d.DrawLine(v(x - r, cy + r), v(x + r, cy - r), b, w, None);
+    }
+
+    /// Minimiert soll ein Video nicht unsichtbar weiterspielen.
+    fn minimized(&mut self, on: bool) {
+        if on {
+            self.mouse = (-1, -1);
+            self.buttons = 0.0;
+        }
+        let Some(v) = &self.video else {
+            self.parked = false;
+            return;
+        };
+        unsafe {
+            if on && !v.engine.IsPaused().as_bool() {
+                let _ = v.engine.Pause();
+                self.parked = true;
+            } else if !on && std::mem::take(&mut self.parked) {
+                let _ = v.engine.Play();
+            }
+        }
+    }
+
     // ---------- Bedienung ----------
 
     fn toast(&mut self, t: String) {
@@ -1242,9 +1367,16 @@ impl App {
         set(w!("Gallery"), index(&MODES, self.strip.mode));
         let mut r = self.restore;
         unsafe {
-            if !self.full && !IsZoomed(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() {
+            let mut pl = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            let _ = GetWindowPlacement(self.hwnd, &mut pl);
+            let zoomed = IsZoomed(self.hwnd).as_bool()
+                || (IsIconic(self.hwnd).as_bool() && pl.flags.contains(WPF_RESTORETOMAXIMIZED));
+            if zoomed || IsIconic(self.hwnd).as_bool() {
+                r = pl.rcNormalPosition;
+            } else if !self.full {
                 let _ = GetWindowRect(self.hwnd, &mut r);
             }
+            set(w!("Maximized"), zoomed as u32);
         }
         for (k, v) in [(w!("X"), r.left), (w!("Y"), r.top), (w!("W"), r.right - r.left), (w!("H"), r.bottom - r.top)] {
             set(k, v as u32);
@@ -1255,7 +1387,9 @@ impl App {
         if (x, y) == self.mouse {
             return;
         }
+        let before = self.button_at(self.mouse.0, self.mouse.1);
         self.mouse = (x, y);
+        self.dirty |= before != self.button_at(x, y);
         self.mouse_at = Instant::now();
         if self.cursor_hidden {
             self.cursor_hidden = false;
@@ -1308,7 +1442,9 @@ impl App {
 
     fn left_down(&mut self, x: i32, y: i32, double: bool) {
         unsafe { SetCapture(self.hwnd) };
-        if self.volume_down(x, y) {
+        if let Some(i) = self.button_at(x, y) {
+            self.drag = Drag::Button(i);
+        } else if self.volume_down(x, y) {
             // schon erledigt
         } else if self.kind == Kind::Video && self.bar && (y as f32 - self.bar_rect().2).abs() < 11.0 * self.dpi {
             self.drag = Drag::Seek;
@@ -1358,6 +1494,7 @@ impl App {
                 self.click_paused = true;
             }
             Drag::Volume => self.save(),
+            Drag::Button(i) if self.button_at(self.mouse.0, self.mouse.1) == Some(i) => self.press_button(i),
             Drag::Strip(_, true) => self.drop_strip(),
             // Kurzer Klick ohne Ziehen waehlt das Bild unter der Maus.
             Drag::Strip(x, false) => {
@@ -1386,6 +1523,9 @@ impl App {
         }
         self.update_video();
         self.update_anim();
+        if self.step_buttons() {
+            need(Duration::ZERO);
+        }
         if self.update_strip() {
             need(Duration::ZERO);
         } else if let Some(d) = self.strip.wait() {
@@ -1415,7 +1555,8 @@ impl App {
         }
         // Ruht die Maus auf Zeitleiste oder Regler, bleiben beide stehen.
         let on_controls = self.bar && self.mouse.1 as f32 > self.size.1 - 28.0 * self.dpi;
-        if !self.cursor_hidden && self.drag == Drag::None && self.auto.is_none() && !on_controls {
+        let on_button = self.button_at(self.mouse.0, self.mouse.1).is_some();
+        if !self.cursor_hidden && self.drag == Drag::None && self.auto.is_none() && !on_controls && !on_button {
             let left = CURSOR_HIDE.saturating_sub(self.mouse_at.elapsed());
             if left.is_zero() {
                 self.cursor_hidden = true;
@@ -1433,6 +1574,11 @@ impl App {
         wait
     }
 }
+
+/// Breite, Hoehe und Randabstand der Fensterknoepfe.
+const BTN_W: f32 = 42.0;
+const BTN_H: f32 = 30.0;
+const BTN_M: f32 = 6.0;
 
 const CMD_MUTE: usize = 1;
 const CMD_REPEAT: usize = 2;
@@ -1585,10 +1731,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
     match msg {
         // Die ganze Fensterflaeche gehoert uns, es gibt keinen Rahmen.
         WM_NCCALCSIZE if w.0 != 0 => {
-            if IsZoomed(hwnd).as_bool() {
+            if IsZoomed(hwnd).as_bool() && (p.is_null() || !(*p).full) {
                 let rc = &mut *(l.0 as *mut RECT);
                 *rc = monitor(MonitorFromRect(rc, MONITOR_DEFAULTTONEAREST)).rcWork;
             }
+            return LRESULT(0);
+        }
+        // Ohne Titelleiste wuerde Windows beim Maximieren die Taskleiste verdecken.
+        WM_GETMINMAXINFO => {
+            let mi = &mut *(l.0 as *mut MINMAXINFO);
+            let m = monitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+            let (a, f) = (m.rcWork, m.rcMonitor);
+            mi.ptMaxPosition = POINT { x: a.left - f.left, y: a.top - f.top };
+            mi.ptMaxSize = POINT { x: a.right - a.left, y: a.bottom - a.top };
+            mi.ptMinTrackSize = POINT { x: 320, y: 240 };
             return LRESULT(0);
         }
         // Acryl auch dann behalten, wenn ein anderes Fenster aktiv ist.
@@ -1665,8 +1821,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             app.stop_strip();
             post(hwnd, WM_MENU);
         }
-        WM_NCHITTEST => return LRESULT(hit_test(hwnd, l, app.full, app.dpi) as isize),
-        WM_SIZE if w.0 as u32 != SIZE_MINIMIZED => {
+        WM_NCHITTEST => {
+            let (x, y) = xy(l);
+            let mut p = POINT { x, y };
+            let _ = ScreenToClient(hwnd, &mut p);
+            // Eingeblendete Knoepfe haben in der Ecke Vorrang vor dem Groessenziehen.
+            if app.buttons > 0.5 && app.button_at(p.x, p.y).is_some() {
+                return LRESULT(HTCLIENT as isize);
+            }
+            return LRESULT(hit_test(hwnd, l, app.full, app.dpi) as isize);
+        }
+        WM_SIZE if w.0 as u32 == SIZE_MINIMIZED => app.minimized(true),
+        WM_SIZE => {
+            app.minimized(false);
+            app.dirty = true;
             app.resized(l.0 as u32 & 0xffff, (l.0 >> 16) as u32 & 0xffff);
         }
         WM_TIMER if w.0 == TICK => app.frame(),
@@ -1888,6 +2056,9 @@ fn run() -> Result<()> {
             click_paused: false,
             fling: (0, now, 0.0),
             auto: None,
+            buttons: 0.0,
+            buttons_at: now,
+            parked: false,
         }));
         let app: *mut App = app;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
@@ -1927,7 +2098,8 @@ fn run() -> Result<()> {
                 }
                 if !visible {
                     visible = true;
-                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let max = shell::get_setting(w!("Maximized"), 0) != 0;
+                    let _ = ShowWindow(hwnd, if max { SW_SHOWMAXIMIZED } else { SW_SHOW });
                     let _ = SetForegroundWindow(hwnd);
                     (*app).dirty = true;
                     continue;
