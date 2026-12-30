@@ -20,10 +20,13 @@ pub enum Action {
     WheelBrowse,
     WheelVolume,
     WheelZoom,
+    WheelSeek,
     Next,
     Prev,
     First,
     Last,
+    Forward,
+    Back,
     Louder,
     Quieter,
     Mute,
@@ -52,16 +55,19 @@ const fn k(v: VIRTUAL_KEY) -> Input {
 }
 
 use Action::*;
-pub const ACTIONS: [Def; 16] = [
+pub const ACTIONS: [Def; 19] = [
     def(WheelBrowse, "Blättern", "WheelBrowse", WHEEL, 0),
     def(WheelVolume, "Lautstärke", "WheelVolume", SHIFT | WHEEL, 0),
     def(WheelZoom, "Zoom", "WheelZoom", CTRL | WHEEL, 0),
+    def(WheelSeek, "Spulen", "WheelSeek", ALT | WHEEL, 0),
     def(Next, "Nächste Datei", "Next", k(VK_RIGHT), k(VK_D)),
     def(Prev, "Vorherige Datei", "Prev", k(VK_LEFT), k(VK_A)),
     def(First, "Erste Datei", "First", k(VK_HOME), 0),
     def(Last, "Letzte Datei", "Last", k(VK_END), 0),
-    def(Louder, "Lauter", "Louder", k(VK_UP), 0),
-    def(Quieter, "Leiser", "Quieter", k(VK_DOWN), 0),
+    def(Forward, "Vorspulen", "Forward", k(VK_UP), k(VK_W)),
+    def(Back, "Zurückspulen", "Back", k(VK_DOWN), k(VK_S)),
+    def(Louder, "Lauter", "Louder", SHIFT | k(VK_UP), 0),
+    def(Quieter, "Leiser", "Quieter", SHIFT | k(VK_DOWN), 0),
     def(Mute, "Ton aus", "Mute", k(VK_M), SHIFT | MIDDLE),
     def(Pause, "Pause", "Pause", k(VK_SPACE), 0),
     def(Repeat, "Wiederholung", "Repeat", k(VK_R), 0),
@@ -72,7 +78,7 @@ pub const ACTIONS: [Def; 16] = [
 ];
 
 pub fn is_wheel(a: Action) -> bool {
-    matches!(a, WheelBrowse | WheelVolume | WheelZoom)
+    matches!(a, WheelBrowse | WheelVolume | WheelZoom | WheelSeek)
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -92,8 +98,12 @@ impl Bindings {
                 b.0[i][s] = get_setting(PCWSTR(name(d, s).as_ptr()), d.default[s]);
             }
         }
-        if get_setting(VERSION, 1) < 2 {
+        let v = get_setting(VERSION, 1);
+        if v < 2 {
             b.upgrade();
+        }
+        if v < 3 {
+            b.upgrade_seek();
         }
         b
     }
@@ -116,8 +126,30 @@ impl Bindings {
         }
     }
 
+    /// Bis 0.7 lag die Lautstaerke auf Pfeil hoch/runter, seit 0.8 wird damit gespult.
+    fn upgrade_seek(&mut self) {
+        let row = |a: Action| ACTIONS.iter().position(|d| d.action == a).unwrap_or(0);
+        for (a, old) in [(Louder, k(VK_UP)), (Quieter, k(VK_DOWN))] {
+            for s in 0..2 {
+                if self.0[row(a)][s] == old {
+                    let new = ACTIONS[row(a)].default[0];
+                    self.0[row(a)][s] = if self.find(new).is_none() { new } else { 0 };
+                }
+            }
+        }
+        // Schon anders vergeben: die eigene Belegung geht vor.
+        for a in [WheelSeek, Forward, Back] {
+            for s in 0..2 {
+                let x = self.0[row(a)][s];
+                if self.0.iter().flatten().filter(|&&y| y == x).count() > 1 {
+                    self.0[row(a)][s] = 0;
+                }
+            }
+        }
+    }
+
     pub fn save(&self) {
-        set_setting(VERSION, 2);
+        set_setting(VERSION, 3);
         for (i, d) in ACTIONS.iter().enumerate() {
             for s in 0..2 {
                 set_setting(PCWSTR(name(d, s).as_ptr()), self.0[i][s]);
@@ -254,13 +286,13 @@ mod tests {
     #[test]
     fn neue_belegung_nimmt_sie_der_alten_weg() {
         let mut b = Bindings::default();
-        assert_eq!(b.assign(10, 1, k(VK_M)), Some("Ton aus"));
+        assert_eq!(b.assign(13, 1, k(VK_M)), Some("Ton aus"));
         assert_eq!(b.find(k(VK_M)), Some(Pause));
         assert_eq!(b.hint(Mute), text(SHIFT | MIDDLE));
         // In derselben Zeile verschieben ist kein Konflikt.
-        assert_eq!(b.assign(10, 0, k(VK_M)), None);
-        assert_eq!(b.0[10], [k(VK_M), 0]);
-        assert_eq!(b.assign(10, 0, 0), None);
+        assert_eq!(b.assign(13, 0, k(VK_M)), None);
+        assert_eq!(b.0[13], [k(VK_M), 0]);
+        assert_eq!(b.assign(13, 0, 0), None);
         assert_eq!(b.find(k(VK_M)), None);
     }
 
@@ -279,6 +311,24 @@ mod tests {
         b.upgrade();
         assert_eq!((b.0[row(Next)][1], b.0[row(Prev)][1]), (0, k(VK_N)));
         assert_eq!(b.find(k(VK_D)), Some(Mute));
+    }
+
+    #[test]
+    fn umstieg_von_0_7() {
+        let row = |a: Action| ACTIONS.iter().position(|d| d.action == a).unwrap();
+        let mut b = Bindings::default();
+        b.0[row(Louder)][0] = k(VK_UP);
+        b.0[row(Quieter)][0] = k(VK_DOWN);
+        b.upgrade_seek();
+        assert_eq!(b, Bindings::default());
+        // Eigene Belegungen von S und Pfeil hoch bleiben.
+        b.0[row(Mute)][0] = k(VK_S);
+        b.0[row(Pause)][1] = k(VK_UP);
+        b.upgrade_seek();
+        assert_eq!(b.find(k(VK_S)), Some(Mute));
+        assert_eq!(b.find(k(VK_UP)), Some(Pause));
+        assert_eq!(b.0[row(Back)], [k(VK_DOWN), 0]);
+        assert_eq!(b.0[row(Forward)], [0, k(VK_W)]);
     }
 
     #[test]

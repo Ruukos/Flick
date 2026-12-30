@@ -159,6 +159,13 @@ struct App {
     pressed: keys::Input,
     bar: bool,
     toast: Option<(String, Instant)>,
+    /// Laufender Sprung im Video.
+    seek: Option<Seek>,
+    /// Sekunden je Tastendruck oder Raste.
+    seek_step: u32,
+    last_step: Instant,
+    /// Zeitleiste zusammen mit der Meldung zeigen, solange gespult wird.
+    timeline: bool,
     volume: u32,
     muted: bool,
     repeat: bool,
@@ -397,6 +404,7 @@ impl App {
         self.last_nav = Some(now);
         self.nav_logged = false;
         self.video = None;
+        self.seek = None;
         self.vsurf = None;
         self.failed = false;
         self.zoom = 1.0;
@@ -477,6 +485,7 @@ impl App {
 
     fn video_failed(&mut self) {
         self.video = None;
+        self.seek = None;
         self.vsurf = None;
         self.failed = true;
         if self.shown.as_ref().is_some_and(|s| s.path != self.path) {
@@ -506,6 +515,8 @@ impl App {
         } else if ev == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE.0 {
             v.size = v.native_size();
             self.vsurf = None;
+        } else if ev == MF_MEDIA_ENGINE_EVENT_SEEKED.0 {
+            self.seek_done();
         } else if ev == MF_MEDIA_ENGINE_EVENT_ENDED.0 && self.repeat {
             // Kommt nur, falls die eingebaute Schleife bei einem Format nicht greift.
             log(|| "Wiederholung von vorn".into());
@@ -751,6 +762,8 @@ impl App {
             if self.bar {
                 self.draw_volume(&d)?;
                 self.draw_bar(&d);
+            } else if self.timeline && self.toast.is_some() {
+                self.draw_bar(&d);
             }
             if fading {
                 d.PopLayer();
@@ -794,7 +807,7 @@ impl App {
         if dur <= 0.0 {
             return;
         }
-        let f = (v.engine.GetCurrentTime() / dur).clamp(0.0, 1.0) as f32;
+        let f = (self.seek.as_ref().map_or_else(|| v.engine.GetCurrentTime(), |s| s.to) / dur).clamp(0.0, 1.0) as f32;
         let (l, r, y) = self.bar_rect();
         let h = 2.5 * self.dpi;
         let b = &self.gfx.brush;
@@ -1279,6 +1292,7 @@ impl App {
 
     fn toast(&mut self, t: String) {
         self.toast = Some((t, Instant::now()));
+        self.timeline = false;
         self.dirty = true;
     }
 
@@ -1351,11 +1365,49 @@ impl App {
         if let Some(v) = &self.video {
             let d = v.duration();
             let (l, r, _) = self.bar_rect();
-            unsafe {
-                let _ = v.engine.SetCurrentTime(d * ((x as f32 - l) / (r - l)).clamp(0.0, 1.0) as f64);
-            }
-            self.dirty = true;
+            self.seek(d * ((x as f32 - l) / (r - l)).clamp(0.0, 1.0) as f64);
         }
+    }
+
+    /// Springt an eine Stelle. Solange ein Sprung laeuft, zaehlt nur das neueste Ziel, sonst staut es sich.
+    fn seek(&mut self, to: f64) {
+        let Some(v) = &self.video else { return };
+        let more = self.seek.is_some();
+        let at = self.seek.as_ref().map_or_else(Instant::now, |s| s.at);
+        if !more {
+            log(|| format!("spulen nach {to:.2} s"));
+            unsafe {
+                let ended = v.engine.IsEnded().as_bool();
+                let _ = v.engine.SetCurrentTime(to);
+                if ended {
+                    let _ = v.engine.Play();
+                }
+            }
+        }
+        self.seek = Some(Seek { to, at, more });
+        self.dirty = true;
+    }
+
+    fn seek_done(&mut self) {
+        if let Some(s) = self.seek.take().filter(|s| s.more) {
+            self.seek(s.to);
+        }
+        self.dirty = true;
+    }
+
+    fn seek_by(&mut self, steps: i32) {
+        let Some(v) = self.video.as_ref().filter(|v| v.ready) else { return };
+        let d = v.duration();
+        if d <= 0.0 {
+            return;
+        }
+        let from = self.seek.as_ref().map_or_else(|| unsafe { v.engine.GetCurrentTime() }, |s| s.to);
+        // Knapp vor dem Ende bleiben, damit das letzte Bild noch zu sehen ist.
+        let to = (from + steps as f64 * self.seek_step as f64).clamp(0.0, (d - 0.1).max(0.0));
+        self.last_step = Instant::now();
+        self.seek(to);
+        self.toast(format!("{} / {}", clock(to), clock(d)));
+        self.timeline = true;
     }
 
     fn update_bar(&mut self) {
@@ -1387,6 +1439,7 @@ impl App {
         match action {
             Some(Action::WheelBrowse) => self.navigate(-n),
             Some(Action::WheelVolume) => self.change_volume(n * 5),
+            Some(Action::WheelSeek) => self.seek_by(n),
             Some(Action::WheelZoom) => self.zoom_at(1.25f32.powi(n), x as f32, y as f32),
             _ => {}
         }
@@ -1421,6 +1474,8 @@ impl App {
         );
         if !held || repeats {
             self.act(a);
+        } else if matches!(a, Action::Forward | Action::Back) && self.last_step.elapsed() >= SEEK_REPEAT {
+            self.act(a);
         }
         true
     }
@@ -1431,6 +1486,8 @@ impl App {
             Action::Prev => self.navigate(-1),
             Action::First => self.navigate(-1_000_000_000),
             Action::Last => self.navigate(1_000_000_000),
+            Action::Forward => self.seek_by(1),
+            Action::Back => self.seek_by(-1),
             Action::Louder => self.change_volume(5),
             Action::Quieter => self.change_volume(-5),
             Action::Mute => self.command(CMD_MUTE),
@@ -1440,7 +1497,7 @@ impl App {
             Action::ZoomOut => self.zoom_at(0.8, self.size.0 / 2.0, self.view_h() / 2.0),
             Action::Fullscreen => post(self.hwnd, WM_FULLSCREEN),
             Action::Close => close(self.hwnd),
-            Action::WheelBrowse | Action::WheelVolume | Action::WheelZoom => {}
+            Action::WheelBrowse | Action::WheelVolume | Action::WheelZoom | Action::WheelSeek => {}
         }
     }
 
@@ -1491,6 +1548,9 @@ impl App {
                 self.open_panel();
                 return;
             }
+            c if (CMD_STEP..CMD_STEP + STEPS.len()).contains(&c) => {
+                self.seek_step = STEPS[c - CMD_STEP];
+            }
             CMD_REVEAL => shell::reveal(&self.path),
             CMD_FULL => post(self.hwnd, WM_FULLSCREEN),
             CMD_CLOSE => close(self.hwnd),
@@ -1521,6 +1581,7 @@ impl App {
         set(w!("Volume"), self.volume);
         set(w!("Muted"), self.muted as u32);
         set(w!("Repeat"), self.repeat as u32);
+        set(w!("SeekStep"), self.seek_step);
         set(w!("Sort"), index(&SORTS, self.sort));
         set(w!("Descending"), self.desc as u32);
         set(w!("Background"), index(&BACKDROPS, self.backdrop));
@@ -1683,6 +1744,10 @@ impl App {
                 need(t - now);
             }
         }
+        // Falls Windows das Ende eines Sprungs nicht meldet.
+        if self.seek.as_ref().is_some_and(|s| s.at.elapsed() > Duration::from_secs(1)) {
+            self.seek_done();
+        }
         self.update_video();
         self.update_anim();
         if self.step_fade() {
@@ -1699,7 +1764,7 @@ impl App {
         if let Some(v) = &self.video {
             let paused = unsafe { v.engine.IsPaused().as_bool() } && self.vsurf.is_some();
             need(Duration::from_millis(if paused { 15 } else { 3 }));
-            if self.bar && !paused {
+            if (self.bar || self.timeline && self.toast.is_some()) && !paused {
                 self.dirty = true;
             }
         }
@@ -1753,9 +1818,31 @@ const CMD_REVEAL: usize = 5;
 const CMD_FULL: usize = 6;
 const CMD_CLOSE: usize = 7;
 const CMD_KEYS: usize = 8;
+const CMD_STEP: usize = 50;
 const CMD_SORT: usize = 100;
 const CMD_BACK: usize = 200;
 const CMD_STRIP: usize = 300;
+
+/// Waehlbare Spulschritte in Sekunden.
+const STEPS: [u32; 8] = [1, 2, 3, 5, 10, 15, 30, 60];
+/// Bei gehaltener Taste hoechstens so oft weiterspringen.
+const SEEK_REPEAT: Duration = Duration::from_millis(120);
+
+struct Seek {
+    to: f64,
+    at: Instant,
+    /// Waehrend des Sprungs kam ein neues Ziel dazu.
+    more: bool,
+}
+
+/// Zeit als 1:05 oder 1:02:05.
+fn clock(s: f64) -> String {
+    let s = s.max(0.0) as u64;
+    match s / 3600 {
+        0 => format!("{}:{:02}", s / 60, s % 60),
+        h => format!("{h}:{:02}:{:02}", s / 60 % 60, s % 60),
+    }
+}
 
 fn index<T: PartialEq + Copy>(all: &[(T, &str)], v: T) -> u32 {
     all.iter().position(|x| x.0 == v).unwrap_or(0) as u32
@@ -1807,7 +1894,7 @@ unsafe fn show_menu(hwnd: HWND, p: *mut App) -> Result<()> {
     let sub = |m: HMENU, s: HMENU, text: &str| AppendMenuW(m, MF_POPUP, s.0 as usize, &HSTRING::from(text));
     let line = |m: HMENU| AppendMenuW(m, MF_SEPARATOR, 0, None);
 
-    let (menu, sort, back, gal) = (CreatePopupMenu()?, CreatePopupMenu()?, CreatePopupMenu()?, CreatePopupMenu()?);
+    let (menu, step, sort, back, gal) = (CreatePopupMenu()?, CreatePopupMenu()?, CreatePopupMenu()?, CreatePopupMenu()?, CreatePopupMenu()?);
     {
         let a = &*p;
         for (i, (k, t)) in SORTS.iter().enumerate() {
@@ -1829,9 +1916,13 @@ unsafe fn show_menu(hwnd: HWND, p: *mut App) -> Result<()> {
         for (i, (k, t)) in MODES.iter().enumerate() {
             add(gal, CMD_STRIP + i, tr(t), *k == a.strip.mode)?;
         }
+        for (i, s) in STEPS.iter().enumerate() {
+            add(step, CMD_STEP + i, &format!("{s} s"), *s == a.seek_step)?;
+        }
         sub(menu, sort, tr("Sortieren nach"))?;
         sub(menu, gal, tr("Galerie"))?;
         sub(menu, back, tr("Hintergrund"))?;
+        sub(menu, step, tr("Spulschritt"))?;
         line(menu)?;
         let key = |t: &str, x: Action| format!("{t}\t{}", a.keys.hint(x));
         add(menu, CMD_REPEAT, &key(tr("Wiederholung"), Action::Repeat), a.repeat)?;
@@ -2243,6 +2334,10 @@ fn run() -> Result<()> {
             pressed: 0,
             bar: false,
             toast: None,
+            seek: None,
+            seek_step: shell::get_setting(w!("SeekStep"), 2).clamp(1, 60),
+            last_step: Instant::now(),
+            timeline: false,
             volume: shell::get_setting(w!("Volume"), 100).min(100),
             muted: shell::get_setting(w!("Muted"), 0) != 0,
             repeat: shell::get_setting(w!("Repeat"), 1) != 0,
@@ -2353,5 +2448,15 @@ fn main() {
         log(|| format!("Abbruch: {e}"));
         let t = HSTRING::from(format!("{}\n{}", tr("Flick konnte nicht starten:"), e.message()));
         unsafe { MessageBoxW(None, &t, w!("Flick"), MB_ICONERROR) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn zeitangabe() {
+        assert_eq!(super::clock(-1.0), "0:00");
+        assert_eq!(super::clock(65.9), "1:05");
+        assert_eq!(super::clock(3725.0), "1:02:05");
     }
 }
