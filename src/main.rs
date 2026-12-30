@@ -1071,7 +1071,8 @@ impl App {
 
     /// Das Ohr hoert logarithmisch: quadratisch umgerechnet verteilt sich der Regler gleichmaessig.
     fn gain(&self) -> f64 {
-        (self.volume as f64 / 100.0).powi(2)
+        // Stumm heisst auch wirklich 0, statt sich nur auf SetMuted zu verlassen.
+        if self.muted { 0.0 } else { (self.volume as f64 / 100.0).powi(2) }
     }
 
     fn over_volume(&self, x: i32, y: i32) -> bool {
