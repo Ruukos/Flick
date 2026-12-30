@@ -18,7 +18,7 @@ const TEXT: f32 = 124.0;
 const TOP: f32 = 58.0;
 /// Rechts liegen oben die Fensterknoepfe, dort beginnt die Leiste darunter.
 const BELOW: f32 = 36.0;
-/// Beim schnellen Durchblaettern erst nach dieser Ruhe oeffnen.
+/// Beim schnellen Durchblaettern mit der Tastatur erst nach dieser Ruhe oeffnen.
 const REST: Duration = Duration::from_millis(160);
 
 #[derive(Clone)]
@@ -64,6 +64,8 @@ pub struct Rail {
     loading: bool,
     /// Schritte, die vor der ersten Liste kamen.
     queued: i32,
+    /// Kamen sie von der Tastatur und oeffnen den Ordner auch?
+    queued_open: bool,
     /// Ebene der zuletzt angeforderten Liste.
     target: Option<PathBuf>,
     /// Gerade erst hineingegangen, noch ist kein Ordner gewaehlt.
@@ -94,6 +96,7 @@ impl Rail {
             gen: 0,
             loading: false,
             queued: 0,
+            queued_open: false,
             target: None,
             fresh: false,
             clicked: None,
@@ -309,7 +312,11 @@ impl App {
         if self.rail_ready() && !self.modal && self.rail_beside(f32::MAX) {
             self.rail_begin();
             self.rail.strip.poke();
-            self.rail.strip.set_hover(self.rail_beside(BESIDE));
+            let (was, near) = (self.rail.strip.hover, self.rail_beside(BESIDE));
+            self.rail.strip.set_hover(near);
+            if was && !near {
+                self.rail_back();
+            }
             self.dirty = true;
         }
     }
@@ -333,16 +340,33 @@ impl App {
         self.rail.strip.set_hover(near);
         if near && !was {
             self.rail_begin();
+        } else if was && !near {
+            self.rail_back();
         }
         self.dirty |= near;
     }
 
-    pub fn rail_step(&mut self, n: i32) {
+    /// Die Maus geht, ohne dass etwas angeklickt wurde: Die Auswahl gleitet zum geoeffneten Ordner zurueck.
+    fn rail_back(&mut self) {
+        if self.opening.is_some() || self.rail.open_at.is_some() {
+            return;
+        }
+        let Some(here) = self.folder() else { return };
+        if let Some(i) = self.rail.list.iter().position(|f| f.path == here) {
+            self.rail.sel = i;
+            self.rail.focus = Some(here);
+            self.dirty = true;
+        }
+    }
+
+    /// Bewegt die Auswahl. Das Mausrad waehlt nur aus, die Tasten oeffnen den Ordner auch.
+    pub fn rail_step(&mut self, n: i32, open: bool) {
         self.rail_begin();
         self.rail.strip.poke();
         self.dirty = true;
         if self.rail.loading && self.rail.list.is_empty() {
             self.rail.queued += n;
+            self.rail.queued_open = open;
             return;
         }
         let max = self.rail.list.len() as i64 - 1;
@@ -352,16 +376,17 @@ impl App {
         if i != self.rail.sel || self.rail.fresh {
             let fast = self.rail.last_step.elapsed() < Duration::from_millis(300);
             self.rail.last_step = Instant::now();
-            self.rail_select(i, if fast { REST } else { Duration::ZERO });
+            self.rail_select(i, open.then_some(if fast { REST } else { Duration::ZERO }));
         }
     }
 
-    fn rail_select(&mut self, i: usize, after: Duration) {
+    /// Oeffnet den Ordner nach der angegebenen Zeit, bei None gar nicht.
+    fn rail_select(&mut self, i: usize, after: Option<Duration>) {
         let Some(f) = self.rail.list.get(i) else { return };
         self.rail.focus = Some(f.path.clone());
         self.rail.sel = i;
         self.rail.fresh = false;
-        self.rail.open_at = Some(Instant::now() + after);
+        self.rail.open_at = after.map(|t| Instant::now() + t);
         self.dirty = true;
     }
 
@@ -372,7 +397,7 @@ impl App {
         self.rail.take(f);
         let n = std::mem::take(&mut self.rail.queued);
         if n != 0 {
-            self.rail_step(n);
+            self.rail_step(n, self.rail.queued_open);
         }
         self.dirty = true;
     }
@@ -476,7 +501,7 @@ impl App {
             Some(Hit::Up) => self.rail_go_up(),
             Some(Hit::Into) => self.rail_into(self.rail.list[self.rail.sel].path.clone()),
             Some(Hit::Folder(i)) => {
-                self.rail_select(i, Duration::ZERO);
+                self.rail_select(i, Some(Duration::ZERO));
                 self.rail.clicked = self.rail.focus.clone();
             }
             None => return false,

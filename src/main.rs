@@ -1878,7 +1878,7 @@ impl App {
             let n = self.wheel / 120;
             self.wheel -= n * 120;
             if n != 0 {
-                self.rail_step(-n);
+                self.rail_step(-n, false);
             }
             return;
         }
@@ -1951,8 +1951,8 @@ impl App {
             Action::Prev => self.navigate(-1),
             Action::First => self.navigate(-1_000_000_000),
             Action::Last => self.navigate(1_000_000_000),
-            Action::NextFolder => self.rail_step(1),
-            Action::PrevFolder => self.rail_step(-1),
+            Action::NextFolder => self.rail_step(1, true),
+            Action::PrevFolder => self.rail_step(-1, true),
             Action::FolderSide => self.swap_rail_side(),
             Action::Forward => self.seek_by(1),
             Action::Back => self.seek_by(-1),

@@ -34,7 +34,7 @@ Flick is not code-signed, so Windows may show a "Windows protected your PC" warn
 | Move the mouse to the top right corner | shows minimize, maximize and close |
 | Click / double-click a video | pause / full screen |
 | Double-click a photo | 100 % / fit to window |
-| Move the mouse to the left edge (or the right one, see below) | folder bar: the wheel or a click opens a folder, a double-click shows its subfolders, a right-click goes up one level |
+| Move the mouse to the left edge (or the right one, see below) | folder bar: the wheel scrolls through the folders, a click opens one, a double-click shows its subfolders, a right-click goes up one level |
 | Move the mouse to the top center | file name with details: resolution, size, dates, camera and exposure, or length, frame rate, codec and bit rate |
 | Move the mouse to the bottom edge | gallery, plus timeline and volume slider for videos |
 
