@@ -27,6 +27,8 @@ pub struct State {
     pub cur: usize,
     pub dir: i32,
     pub want_full: Option<PathBuf>,
+    /// Beim schnellen Durchfahren lohnt Vorausladen nicht, dann zaehlt nur das aktuelle Bild.
+    pub only_current: bool,
     pub slots: HashMap<PathBuf, Slot>,
     full_loading: bool,
 }
@@ -53,7 +55,8 @@ impl State {
     fn next_job(&mut self) -> Option<(Item, bool)> {
         self.evict();
         let mut used: usize = 0;
-        for (n, &o) in ORDER.iter().enumerate() {
+        let count = if self.only_current { 1 } else { ORDER.len() };
+        for (n, &o) in ORDER.iter().enumerate().take(count) {
             let Some(it) = self.at(o).cloned() else { continue };
             match self.slots.get(&it.path) {
                 None if n < 4 || used < BUDGET => {

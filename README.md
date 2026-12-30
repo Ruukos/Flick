@@ -7,9 +7,12 @@ Minimaler, schneller Foto- und Video-Viewer für Windows 10/11 (x64). Eine einze
 | Eingabe | Wirkung |
 |--|--|
 | Mausrad | nächste / vorherige Datei, die Galerie blendet sich dabei ein |
-| Mittelklick | schließen |
+| Mittelklick (außerhalb der Galerie) | schließen |
 | Rechtsklick | Menü: Sortierung, Galerie, Hintergrund, Wiederholung, Vollbild |
 | Klick auf ein Galeriebild | springt dorthin |
+| Galerie mit links ziehen | blättert mit Schwung, je schneller der Wisch und je größer der Ordner, desto weiter |
+| Mittelklick auf die Galerie | schnelles Scrollen: Maus nach links/rechts bestimmt Tempo und Richtung, nächster Klick hält an |
+| Klick auf das Bild | versteckt die Galerie |
 | Ziehen am Bild | Fenster verschieben, gezoomt den Ausschnitt |
 | Ziehen am Fensterrand | Größe ändern |
 | Strg + Mausrad | an der Mausposition zoomen |
@@ -28,7 +31,7 @@ Standard ist das Aufnahmedatum, neueste zuerst. Es kommt aus den Dateien selbst 
 
 ## Hintergrund
 
-Acryl (ab Windows 11 22H2), Transparent oder Schwarz. Zeigt sich das Acryl nicht, hilft „Acryl (Alternative)“. Windows schaltet Acryl ab, wenn die Transparenzeffekte ausgeschaltet sind oder der Energiesparmodus läuft.
+Acryl, Transparent oder Schwarz. Windows schaltet Acryl ab, wenn die Transparenzeffekte ausgeschaltet sind oder der Energiesparmodus läuft.
 
 ## Einrichten
 

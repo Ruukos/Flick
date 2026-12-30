@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 pub const CELL: f32 = 56.0;
 pub const BIG: f32 = 84.0;
 const GAP: f32 = 6.0;
+/// Zeitkonstante des Ausrollens in Sekunden.
+const COAST: f32 = 0.6;
 const STAY: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -16,6 +18,19 @@ pub enum Mode {
 pub const MODES: [(Mode, &str); 3] =
     [(Mode::Scroll, "Beim Scrollen"), (Mode::Always, "Immer"), (Mode::Off, "Aus")];
 
+/// Wer bestimmt gerade die Position?
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Motion {
+    /// Faehrt weich zum aktuellen Bild.
+    Follow,
+    /// Haengt an der Maus.
+    Drag,
+    /// Rollt nach dem Loslassen aus (Bilder pro Sekunde).
+    Coast(f32),
+    /// Mittelklick: laeuft mit fester Geschwindigkeit, bis geklickt wird.
+    Auto(f32),
+}
+
 pub struct Strip {
     pub mode: Mode,
     /// Aktuelle, animierte Position in der Liste (Bruchteile moeglich).
@@ -24,17 +39,37 @@ pub struct Strip {
     pub alpha: f32,
     until: Instant,
     pub hover: bool,
+    pub motion: Motion,
+    /// Per Klick versteckt, obwohl die Maus noch unten steht.
+    dismissed: bool,
     last: Instant,
 }
 
 impl Strip {
     pub fn new(mode: Mode) -> Self {
         let now = Instant::now();
-        Strip { mode, pos: 0.0, alpha: 0.0, until: now, hover: false, last: now }
+        Strip { mode, pos: 0.0, alpha: 0.0, until: now, hover: false, motion: Motion::Follow, dismissed: false, last: now }
     }
 
     pub fn poke(&mut self) {
         self.until = Instant::now() + STAY;
+        self.dismissed = false;
+    }
+
+    /// Versteckt die Leiste. Liefert false, wenn es nichts zu verstecken gab.
+    pub fn dismiss(&mut self) -> bool {
+        if self.mode != Mode::Scroll || !self.shown() {
+            return false;
+        }
+        self.until = Instant::now();
+        self.dismissed = true;
+        true
+    }
+
+    /// Maus im unteren Bereich? Nach dem Verstecken muss sie ihn erst einmal verlassen.
+    pub fn set_hover(&mut self, near: bool) {
+        self.hover = near;
+        self.dismissed &= near;
     }
 
     pub fn jump(&mut self, target: usize) {
@@ -45,17 +80,50 @@ impl Strip {
         match self.mode {
             Mode::Off => false,
             Mode::Always => true,
-            Mode::Scroll => self.hover || Instant::now() < self.until,
+            Mode::Scroll => self.free() || (self.hover && !self.dismissed) || Instant::now() < self.until,
         }
     }
 
+    /// Wird die Leiste gerade schnell bewegt, statt dem aktuellen Bild zu folgen?
+    pub fn free(&self) -> bool {
+        self.motion != Motion::Follow
+    }
+
     /// Ein Animationsschritt, unabhaengig von der Bildrate. Liefert true, solange sich etwas bewegt.
-    pub fn step(&mut self, target: usize) -> bool {
+    pub fn step(&mut self, target: usize, len: usize) -> bool {
         let now = Instant::now();
         // Nach einer Ruhephase nicht mit einem Riesenschritt beginnen.
         let dt = (now - self.last).as_secs_f32().min(0.034);
         self.last = now;
-        self.advance(target as f32, self.shown(), dt)
+        let rolling = self.roll(len, dt);
+        let target = if self.free() { self.pos } else { target as f32 };
+        self.advance(target, self.shown(), dt) || rolling
+    }
+
+    fn roll(&mut self, len: usize, dt: f32) -> bool {
+        let v = match self.motion {
+            Motion::Coast(v) | Motion::Auto(v) => v,
+            _ => return false,
+        };
+        self.shift(v * dt, len);
+        let end = self.pos <= 0.0 && v < 0.0 || self.pos >= len.saturating_sub(1) as f32 && v > 0.0;
+        if let Motion::Coast(v) = &mut self.motion {
+            *v *= (-dt / COAST).exp();
+            if end || v.abs() < 3.0 {
+                self.motion = Motion::Follow;
+            }
+            return true;
+        }
+        v != 0.0 && !end
+    }
+
+    pub fn shift(&mut self, items: f32, len: usize) {
+        self.pos = (self.pos + items).clamp(0.0, len.saturating_sub(1) as f32);
+    }
+
+    /// Bild, das der Mitte am naechsten ist.
+    pub fn nearest(&self) -> usize {
+        self.pos.round() as usize
     }
 
     fn advance(&mut self, target: f32, shown: bool, dt: f32) -> bool {
@@ -77,7 +145,7 @@ impl Strip {
 
     /// Wann muss ohne Bewegung wieder nachgesehen werden (Ausblenden)?
     pub fn wait(&self) -> Option<Duration> {
-        (self.mode == Mode::Scroll && self.alpha > 0.0 && !self.hover)
+        (self.mode == Mode::Scroll && self.alpha > 0.0 && !self.free() && (!self.hover || self.dismissed))
             .then(|| self.until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))
     }
 
@@ -98,6 +166,23 @@ impl Strip {
         a.min(b)..b
     }
 }
+
+/// Uebersetzt Mausgeschwindigkeit (Pixel pro Sekunde, DPI-bereinigt) in Bilder pro Sekunde.
+/// Langsam gezogen klebt die Leiste an der Maus, schnelle Wische greifen umso weiter, je groesser der Ordner.
+pub fn drag_speed(px: f32, len: usize) -> f32 {
+    let k = (len as f32 / 400.0).clamp(0.1, 100.0);
+    px / (CELL + GAP) * (1.0 + (px / 1500.0).powi(2) * k)
+}
+
+/// Mittelklick-Scrollen: Tempo (Bilder pro Sekunde) nach Abstand vom Klickpunkt.
+/// Bei 400 Pixeln Abstand ist der ganze Ordner in etwa 3 Sekunden durch.
+pub fn auto_speed(px: f32, len: usize) -> f32 {
+    let u = ((px.abs() - DEAD) / 400.0).clamp(0.0, 1.5);
+    px.signum() * (u * 20.0 + u.powf(2.5) * len as f32 / 3.0)
+}
+
+/// Totzone um den Klickpunkt.
+pub const DEAD: f32 = 10.0;
 
 #[cfg(test)]
 mod tests {
@@ -127,6 +212,53 @@ mod tests {
                 assert!(x1 - x0 >= (w0 + w1) / 2.0, "{} {i}", s.pos);
             }
         }
+    }
+
+    fn coast(len: usize, px: f32) -> f32 {
+        let mut s = Strip::new(Mode::Scroll);
+        s.motion = Motion::Coast(drag_speed(px, len));
+        let mut n = 0;
+        while s.free() {
+            s.roll(len, 1.0 / 144.0);
+            n += 1;
+            assert!(n < 144 * 8, "rollt zu lange");
+        }
+        s.pos
+    }
+
+    #[test]
+    fn wischgeste() {
+        // Langsam: praktisch 1:1 mit der Maus.
+        assert!((drag_speed(100.0, 20000) * (CELL + GAP) / 100.0) < 1.5);
+        assert_eq!(drag_speed(-900.0, 500), -drag_speed(900.0, 500));
+        // Ein kraeftiger Wisch kommt in 20.000 Bildern tausende weit, bleibt aber in der Liste.
+        let far = coast(20000, 3000.0);
+        assert!(far > 3000.0 && far <= 19999.0, "{far}");
+        assert!(coast(50, 3000.0) <= 49.0);
+        assert!(coast(0, 3000.0) == 0.0);
+    }
+
+    #[test]
+    fn mittelklick_tempo() {
+        assert_eq!(auto_speed(DEAD - 1.0, 20000), 0.0);
+        assert!(auto_speed(60.0, 20000) < 80.0 && auto_speed(60.0, 20000) > 0.0);
+        assert!(auto_speed(-410.0, 20000) < -6000.0);
+    }
+
+    #[test]
+    fn versteckt_bis_die_maus_weg_war() {
+        let mut s = Strip::new(Mode::Scroll);
+        assert!(!s.dismiss());
+        s.set_hover(true);
+        assert!(s.dismiss() && !s.shown());
+        s.set_hover(true);
+        assert!(!s.shown());
+        s.set_hover(false);
+        s.set_hover(true);
+        assert!(s.shown());
+        s.dismiss();
+        s.poke();
+        assert!(s.shown());
     }
 
     #[test]

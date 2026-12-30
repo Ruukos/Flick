@@ -42,7 +42,7 @@ impl Thumbs {
     pub fn start(cache: &'static crate::cache::Cache, hwnd: usize, size: u32) -> &'static Thumbs {
         let t: &'static Thumbs =
             Box::leak(Box::new(Thumbs { st: Mutex::default(), cv: Condvar::new(), hwnd, size }));
-        for _ in 0..2 {
+        for _ in 0..3 {
             std::thread::spawn(move || t.worker(&cache.dev));
         }
         t

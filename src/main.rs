@@ -16,7 +16,7 @@ use shell::{Item, Kind, SortKey, SORTS};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use strip::{Mode, Strip, BIG, MODES};
+use strip::{Mode, Motion, Strip, BIG, MODES};
 use thumbs::Thumbs;
 use std::time::{Duration, Instant};
 use video::Video;
@@ -106,8 +106,10 @@ struct VideoSurface {
 enum Drag {
     None,
     Press(i32, i32),
-    /// Klick in die Galerie, soll nichts weiter ausloesen.
-    Strip,
+    /// Klick hat nur die Galerie versteckt.
+    Dismiss(i32, i32),
+    /// Galerie an der Maus: Startpunkt, schon bewegt?
+    Strip(i32, bool),
     Pan(i32, i32),
     Seek,
 }
@@ -159,6 +161,11 @@ struct App {
     full: bool,
     restore: RECT,
     tracking: bool,
+    click_paused: bool,
+    /// Letzter Mauspunkt, Zeitpunkt und geglaettetes Tempo beim Ziehen der Galerie.
+    fling: (i32, Instant, f32),
+    /// Klickpunkt des Mittelklick-Scrollens.
+    auto: Option<(i32, i32)>,
 }
 
 fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
@@ -305,6 +312,7 @@ impl App {
     // ---------- Navigation ----------
 
     fn navigate(&mut self, step: i32) {
+        self.stop_strip();
         let max = self.list.len() as i64 - 1;
         self.go((self.cur as i64 + step as i64).clamp(0, max.max(0)) as usize);
         self.strip.poke();
@@ -360,10 +368,13 @@ impl App {
         self.failed = false;
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
-        self.drag = Drag::None;
+        let scrub = self.strip.free();
+        if !matches!(self.drag, Drag::Strip(..)) {
+            self.drag = Drag::None;
+        }
         self.toast = None;
         self.gen += 1;
-        self.open_video_at = (self.kind == Kind::Video).then_some(if fast { now + SETTLE } else { now });
+        self.open_video_at = (self.kind == Kind::Video).then_some(if fast || scrub { now + SETTLE } else { now });
         // Bildschirm waehrend eines Videos nicht abschalten.
         let awake = if self.kind == Kind::Video { ES_CONTINUOUS | ES_DISPLAY_REQUIRED } else { ES_CONTINUOUS };
         unsafe { SetThreadExecutionState(awake) };
@@ -668,6 +679,12 @@ impl App {
             if self.strip.alpha > 0.0 {
                 self.draw_strip(&d);
             }
+            if let Some((x, y)) = self.auto {
+                self.draw_anchor(&d, x as f32, y as f32);
+            }
+            if self.strip.free() {
+                self.label(&d, &self.scrub_text(), self.size.1 - self.strip_h() - 24.0 * self.dpi)?;
+            }
             if self.bar {
                 self.draw_bar(&d);
             }
@@ -734,7 +751,14 @@ impl App {
     }
 
     fn update_strip(&mut self) -> bool {
-        let moving = self.strip.step(self.cur);
+        let was_free = self.strip.free();
+        let moving = self.strip.step(self.cur, self.list.len());
+        if was_free {
+            self.go(self.strip.nearest());
+            if !self.strip.free() {
+                self.strip_done();
+            }
+        }
         if self.strip.alpha > 0.0 {
             let r = self.strip.range(self.size.0 / 2.0 / self.dpi, self.list.len());
             if r != self.thumb_range {
@@ -798,6 +822,142 @@ impl App {
                 d.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: r, radiusY: r }, &b, 2.0 * self.dpi, None);
             }
         }
+    }
+
+    /// Orientierung beim Durchfahren: Position und je nach Sortierung Datum oder Name.
+    fn scrub_text(&self) -> String {
+        let Some(it) = self.list.get(self.cur) else { return String::new() };
+        let what = match self.sort {
+            SortKey::Taken => dates::text(it.taken.filter(|&t| t > 0).unwrap_or(it.mtime)),
+            SortKey::Modified => dates::text(it.mtime),
+            _ => it.path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        };
+        format!("{what}   {} / {}", self.cur + 1, self.list.len())
+    }
+
+    /// Beginnt schnelles Bewegen der Leiste, egal ob per Ziehen oder Mittelklick.
+    fn free_strip(&mut self, m: Motion) {
+        self.strip.motion = m;
+        self.cache.st.lock().unwrap().only_current = true;
+        self.dirty = true;
+    }
+
+    /// Haelt die Leiste an. Liefert false, wenn sie sich nicht frei bewegt hat.
+    fn stop_strip(&mut self) -> bool {
+        if !self.strip.free() {
+            return false;
+        }
+        self.strip.motion = Motion::Follow;
+        self.strip_done();
+        true
+    }
+
+    fn stop_and_dismiss(&mut self) -> bool {
+        self.stop_strip();
+        self.strip.dismiss()
+    }
+
+    fn strip_done(&mut self) {
+        self.auto = None;
+        self.cache.st.lock().unwrap().only_current = false;
+        self.cache.wake();
+        self.strip.poke();
+        self.dirty = true;
+    }
+
+    fn drag_strip(&mut self, x: i32) {
+        let Drag::Strip(x0, moved) = self.drag else { return };
+        if !moved {
+            if ((x - x0) as f32).abs() < 4.0 * self.dpi {
+                return;
+            }
+            self.drag = Drag::Strip(x, true);
+            self.free_strip(Motion::Drag);
+            self.fling = (x, Instant::now(), 0.0);
+            return;
+        }
+        let (px, at, v) = self.fling;
+        let dt = at.elapsed().as_secs_f32();
+        // Mausereignisse kommen teils im Millisekundenabstand, erst sammeln.
+        if dt < 0.004 {
+            return;
+        }
+        // Nach links ziehen bringt die naechsten Bilder, wie auf dem Handy.
+        let now = (px - x) as f32 / self.dpi / dt;
+        let v = v + (now - v) * (1.0 - (-dt / 0.03).exp());
+        self.fling = (x, Instant::now(), v);
+        let speed = strip::drag_speed(now.abs().min(v.abs() * 1.5), self.list.len());
+        self.strip.shift(now.signum() * speed * dt, self.list.len());
+        self.dirty = true;
+    }
+
+    fn drop_strip(&mut self) {
+        let (_, at, v) = self.fling;
+        let v = strip::drag_speed(v, self.list.len());
+        // Vor dem Loslassen angehalten heisst: genau hier bleiben.
+        if at.elapsed() < Duration::from_millis(60) && v.abs() > 6.0 {
+            self.free_strip(Motion::Coast(v));
+        } else {
+            self.stop_strip();
+        }
+    }
+
+    fn auto_move(&mut self, x: i32) {
+        if let Some((x0, _)) = self.auto {
+            let v = strip::auto_speed((x - x0) as f32 / self.dpi, self.list.len());
+            self.strip.motion = Motion::Auto(v);
+            self.dirty = true;
+        }
+    }
+
+    /// Mittlere Taste. Liefert true, wenn sie der Galerie galt und das Fenster offen bleiben soll.
+    fn middle_down(&mut self, x: i32, y: i32) -> bool {
+        if self.auto.is_some() {
+            self.stop_strip();
+            return true;
+        }
+        if !self.in_strip(x, y) {
+            return false;
+        }
+        self.auto = Some((x, y));
+        self.free_strip(Motion::Auto(0.0));
+        true
+    }
+
+    fn middle_up(&mut self) {
+        // Gehalten und gezogen: beim Loslassen Schluss. Nur geklickt: laeuft weiter bis zum naechsten Klick.
+        if matches!(self.strip.motion, Motion::Auto(v) if v != 0.0) {
+            self.stop_strip();
+        }
+    }
+
+    unsafe fn draw_anchor(&self, d: &ID2D1DeviceContext, x: f32, y: f32) {
+        let b = &self.gfx.brush;
+        let k = self.dpi;
+        let e = |r: f32| D2D1_ELLIPSE { point: Vector2 { x, y }, radiusX: r * k, radiusY: r * k };
+        b.SetColor(&rgba(0.08, 0.08, 0.08, 0.75));
+        d.FillEllipse(&e(15.0), b);
+        b.SetColor(&rgba(1.0, 1.0, 1.0, 0.95));
+        d.DrawEllipse(&e(15.0), b, 1.5 * k, None);
+        d.FillEllipse(&e(2.5), b);
+        for s in [-1.0, 1.0] {
+            let tip = Vector2 { x: x + s * 11.0 * k, y };
+            for dy in [-4.0, 4.0] {
+                d.DrawLine(tip, Vector2 { x: x + s * 7.0 * k, y: y + dy * k }, b, 1.5 * k, None);
+            }
+        }
+    }
+
+    /// Irgendwo auf der sichtbaren Bilderreihe, auch in den Luecken?
+    fn in_strip(&self, x: i32, y: i32) -> bool {
+        let r = &self.thumb_range;
+        if self.strip.alpha < 0.3 || r.is_empty() || (y as f32 - self.strip_y()).abs() > BIG / 2.0 * self.dpi {
+            return false;
+        }
+        let (a, wa) = self.strip.cell(r.start);
+        let (b, wb) = self.strip.cell(r.end - 1);
+        let x = (x as f32 - self.size.0 / 2.0) / self.dpi;
+        x >= a - wa / 2.0 && x <= b + wb / 2.0
     }
 
     fn strip_hit(&self, x: i32, y: i32) -> Option<usize> {
@@ -881,7 +1041,7 @@ impl App {
 
     fn update_bar(&mut self) {
         let near = self.mouse.1 as f32 > self.size.1 - self.strip_h() && !self.cursor_hidden;
-        self.strip.hover = near;
+        self.strip.set_hover(near);
         let on = self.kind == Kind::Video && (near || self.drag == Drag::Seek);
         if on != self.bar {
             self.bar = on;
@@ -911,6 +1071,9 @@ impl App {
 
     fn key(&mut self, vk: u16) {
         match VIRTUAL_KEY(vk) {
+            VK_ESCAPE if self.auto.is_some() => {
+                self.stop_strip();
+            }
             VK_ESCAPE if self.full => post(self.hwnd, WM_FULLSCREEN),
             VK_ESCAPE => close(self.hwnd),
             VK_F11 | VK_RETURN => post(self.hwnd, WM_FULLSCREEN),
@@ -1009,8 +1172,10 @@ impl App {
             self.tracking = unsafe { TrackMouseEvent(&mut t) }.is_ok();
         }
         match self.drag {
+            Drag::Strip(..) => self.drag_strip(x),
             // Nicht gezoomt: am Bild laesst sich das ganze Fenster verschieben.
-            Drag::Press(px, py) if self.zoom <= 1.0 && !self.full && ((x - px).abs() > 4 || (y - py).abs() > 4) => {
+            Drag::Press(px, py) | Drag::Dismiss(px, py)
+                if self.zoom <= 1.0 && !self.full && ((x - px).abs() > 4 || (y - py).abs() > 4) => {
                 self.drag = Drag::None;
                 unsafe {
                     let _ = ReleaseCapture();
@@ -1020,7 +1185,7 @@ impl App {
                     let _ = PostMessageW(Some(self.hwnd), WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), l);
                 }
             }
-            Drag::Press(px, py) if self.zoom > 1.0 && ((x - px).abs() > 3 || (y - py).abs() > 3) => {
+            Drag::Press(px, py) | Drag::Dismiss(px, py) if self.zoom > 1.0 && ((x - px).abs() > 3 || (y - py).abs() > 3) => {
                 self.drag = Drag::Pan(px, py);
                 self.mouse_move_pan(x, y);
             }
@@ -1028,6 +1193,7 @@ impl App {
             Drag::Seek => self.seek_to(x),
             _ => {}
         }
+        self.auto_move(x);
         self.update_bar();
     }
 
@@ -1045,13 +1211,21 @@ impl App {
         if self.kind == Kind::Video && self.bar && (y as f32 - self.bar_rect().2).abs() < 11.0 * self.dpi {
             self.drag = Drag::Seek;
             self.seek_to(x);
-        } else if let Some(i) = self.strip_hit(x, y) {
-            self.go(i);
-            self.strip.poke();
-            self.drag = Drag::Strip;
+        } else if self.auto.is_some() {
+            self.stop_strip();
+        } else if self.in_strip(x, y) {
+            // Rollt die Leiste noch, haelt der Klick sie nur an.
+            let rolling = self.stop_strip();
+            self.drag = Drag::Strip(x, rolling);
+            if rolling {
+                self.fling = (x, Instant::now(), 0.0);
+                self.free_strip(Motion::Drag);
+            }
         } else if double && self.kind == Kind::Video {
-            // Der erste Klick hat pausiert, das hier rueckgaengig machen.
-            self.toggle_pause();
+            // Hat der erste Klick pausiert, das hier rueckgaengig machen.
+            if std::mem::take(&mut self.click_paused) {
+                self.toggle_pause();
+            }
             post(self.hwnd, WM_FULLSCREEN);
         } else if double && self.kind == Kind::Image {
             // Doppelklick: Originalgroesse und zurueck.
@@ -1062,6 +1236,10 @@ impl App {
             } else if let Some((w, h, _, v)) = self.content() {
                 self.zoom_at(1.0 / self.fit(w, h, v), x as f32, y as f32);
             }
+        } else if self.stop_and_dismiss() {
+            self.click_paused = false;
+            self.dirty = true;
+            self.drag = Drag::Dismiss(x, y);
         } else {
             self.drag = Drag::Press(x, y);
         }
@@ -1072,8 +1250,20 @@ impl App {
         unsafe {
             let _ = ReleaseCapture();
         }
-        if matches!(was, Drag::Press(..)) && self.kind == Kind::Video {
-            self.toggle_pause();
+        match was {
+            Drag::Press(..) if self.kind == Kind::Video => {
+                self.toggle_pause();
+                self.click_paused = true;
+            }
+            Drag::Strip(_, true) => self.drop_strip(),
+            // Kurzer Klick ohne Ziehen waehlt das Bild unter der Maus.
+            Drag::Strip(x, false) => {
+                if let Some(i) = self.strip_hit(x, self.strip_y() as i32) {
+                    self.go(i);
+                }
+                self.strip.poke();
+            }
+            _ => {}
         }
         self.update_bar();
     }
@@ -1120,7 +1310,7 @@ impl App {
                 need(left);
             }
         }
-        if !self.cursor_hidden && self.drag == Drag::None {
+        if !self.cursor_hidden && self.drag == Drag::None && self.auto.is_none() {
             let left = CURSOR_HIDE.saturating_sub(self.mouse_at.elapsed());
             if left.is_zero() {
                 self.cursor_hidden = true;
@@ -1348,18 +1538,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         }
         // Erst beim Loslassen schliessen, sonst landet der Klick im Fenster darunter.
         WM_MBUTTONDOWN => {
-            app.middle = true;
+            app.middle = !app.middle_down(xy(l).0, xy(l).1);
             SetCapture(hwnd);
         }
         WM_MBUTTONUP => {
             if app.middle {
                 close(hwnd);
+            } else {
+                let _ = ReleaseCapture();
+                app.middle_up();
             }
         }
         WM_LBUTTONDOWN => app.left_down(xy(l).0, xy(l).1, false),
         WM_LBUTTONDBLCLK => app.left_down(xy(l).0, xy(l).1, true),
         WM_LBUTTONUP => app.left_up(),
-        WM_RBUTTONUP => post(hwnd, WM_MENU),
+        WM_CAPTURECHANGED if l.0 != hwnd.0 as isize && matches!(app.drag, Drag::Strip(..)) => {
+            app.drag = Drag::None;
+            app.stop_strip();
+        }
+        WM_RBUTTONUP => {
+            app.stop_strip();
+            post(hwnd, WM_MENU);
+        }
         WM_NCHITTEST => return LRESULT(hit_test(hwnd, l, app.full, app.dpi) as isize),
         WM_SIZE if w.0 as u32 != SIZE_MINIMIZED => {
             app.resized(l.0 as u32 & 0xffff, (l.0 >> 16) as u32 & 0xffff);
@@ -1580,6 +1780,9 @@ fn run() -> Result<()> {
             full: false,
             restore: r,
             tracking: false,
+            click_paused: false,
+            fling: (0, now, 0.0),
+            auto: None,
         }));
         let app: *mut App = app;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
