@@ -1,67 +1,74 @@
 # Flick
 
-Minimaler, schneller Foto- und Video-Viewer für Windows 10/11 (x64). Eine einzelne Datei, `flick.exe`, ohne Installation und ohne Abhängigkeiten.
+A minimal, fast photo and video viewer for Windows 10/11 (x64). One single file, `flick.exe`, with no installer and no dependencies.
 
-## Bedienung
+## Getting started
 
-| Eingabe | Wirkung |
+Unzip the folder to a permanent location. Then either:
+
+- drag a photo, video or folder onto `flick.exe`, or start `flick.exe` and pick a file, or
+- run `Set as default.cmd` and choose Flick in the Windows settings page that opens. After that, photos and videos open in Flick with a double-click.
+
+`Unregister.cmd` removes all of Flick's registry entries again, including your saved settings. After that you can delete the folder.
+
+Flick is not code-signed, so Windows may show a "Windows protected your PC" warning the first time you start it.
+
+## Controls
+
+| Input | Action |
 |--|--|
-| Mausrad | nächste / vorherige Datei, die Galerie blendet sich dabei ein |
-| Mittelklick (außerhalb der Galerie) | schließen |
-| Rechtsklick | Menü: Sortierung, Galerie, Hintergrund, Wiederholung, Vollbild |
-| Klick auf ein Galeriebild | springt dorthin |
-| Galerie mit links ziehen | blättert mit Schwung, je schneller der Wisch und je größer der Ordner, desto weiter |
-| Mittelklick auf die Galerie | schnelles Scrollen: Maus nach links/rechts bestimmt Tempo und Richtung, nächster Klick hält an |
-| Klick auf das Bild | versteckt die Galerie |
-| Ziehen am Bild | Fenster verschieben, gezoomt den Ausschnitt |
-| Ziehen am Fensterrand | Größe ändern |
-| Strg + Mausrad | an der Mausposition zoomen |
-| Umschalt + Mausrad | Lautstärke |
-| Umschalt + Mittelklick | Ton aus / an |
-| Lautstärkeregler unten rechts (Video) | ziehen, klicken oder Mausrad darüber; Klick auf den Lautsprecher schaltet stumm |
-| Maus in die Ecke oben rechts | blendet Minimieren, Maximieren und Schließen ein |
-| Klick / Doppelklick auf ein Video | Pause / Vollbild |
-| Doppelklick auf ein Foto | 100 % / einpassen |
-| Maus an den unteren Rand | Galerie, bei Videos auch Zeitleiste und Lautstärkeregler |
+| Mouse wheel | next / previous file, the gallery fades in while you scroll |
+| Middle click (outside the gallery) | close |
+| Right-click | menu: sorting, gallery, background, repeat, mute, full screen, key bindings |
+| Click a gallery thumbnail | jump to that file |
+| Drag the gallery with the left button | flick through it with momentum; the faster the swipe and the larger the folder, the further it goes |
+| Middle click on the gallery | auto-scroll: move the mouse left or right to set speed and direction, click again to stop |
+| Click the picture | hide the gallery |
+| Drag the picture | move the window, or pan when zoomed in |
+| Drag the window edge | resize |
+| Ctrl + mouse wheel | zoom at the mouse position |
+| Shift + mouse wheel | volume |
+| Shift + middle click | mute / unmute |
+| Volume slider at the bottom right (video) | drag, click or use the wheel over it; click the speaker to mute |
+| Move the mouse to the top right corner | shows minimize, maximize and close |
+| Click / double-click a video | pause / full screen |
+| Double-click a photo | 100 % / fit to window |
+| Move the mouse to the bottom edge | gallery, plus timeline and volume slider for videos |
 
-Tastatur: Pfeil links/rechts oder `A`/`D` blättert, Pos1/Ende springt, Pfeil hoch/runter Lautstärke, Leertaste Pause, `M` Ton aus, `R` Wiederholung, `F11` oder Eingabe Vollbild, `Esc` verlässt das Vollbild und schließt.
+Keyboard: left/right arrow or `A`/`D` to browse, Home/End to jump to the first or last file, up/down arrow for volume, Space to pause, `M` to mute, `R` to toggle repeat, `F11` or Enter for full screen, `Esc` to leave full screen and to close.
 
-Tasten, Maustasten und Mausrad-Kombinationen lassen sich ändern: Rechtsklick, dann „Tastenbelegung …“. Ein Klick auf ein Feld wartet auf die neue Eingabe, ein Rechtsklick leert es. Jede Eingabe gibt es nur einmal.
+Keys, mouse buttons and wheel combinations can be changed: right-click, then "Key bindings …". Click a field and press the new input, or right-click a field to clear it. Each input can only be used once.
 
-Alle Einstellungen sowie Lage und Größe des Fensters werden gemerkt.
+All settings are remembered, as well as the size and position of the window.
 
-Beim Öffnen und Schließen blendet das Fenster kurz ein und aus. Sind Animationseffekte in Windows abgeschaltet, entfällt das.
+The window briefly fades in and out when opening and closing. This is skipped if animation effects are turned off in Windows.
 
-## Sprache
+## Language
 
-Flick folgt der Anzeigesprache von Windows: Deutsch auf deutschen Systemen, sonst Englisch.
+Flick follows the Windows display language: German on German systems, English everywhere else.
 
-## Sortierung
+## Sorting
 
-Standard ist das Aufnahmedatum, neueste zuerst. Es kommt aus den Dateien selbst (EXIF, MP4/MOV); fehlt es, zählt das Änderungsdatum. Zur Wahl stehen außerdem Änderungsdatum, Name, Größe, Typ und „Wie im Explorer“, jeweils auf- oder absteigend.
+The default is date taken, newest first. The date is read from the files themselves (EXIF, MP4/MOV); if there is none, the date modified is used. You can also sort by date modified, name, size, type or "Same as Explorer". All except the last can be ascending or descending.
 
-## Hintergrund
+## Background
 
-Acryl, Transparent oder Schwarz. „Acryl stark“ zeichnet noch weicher und nutzt die offizielle Windows-Schnittstelle. Windows schaltet Acryl ab, wenn die Transparenzeffekte ausgeschaltet sind oder der Energiesparmodus läuft.
+Acrylic, Transparent or Black. "Strong acrylic" blurs more heavily and uses the official Windows interface. Windows turns acrylic off when transparency effects are disabled or energy saver is on.
 
-## Einrichten
+## Formats
 
-`flick.exe` an einen festen Ort legen, dann `Als Standard einrichten.cmd` starten und Flick in den Windows-Einstellungen auswählen. `Abmelden.cmd` entfernt alle Einträge wieder. Ohne Einrichtung: Datei auf `flick.exe` ziehen oder `flick.exe` starten und eine Datei wählen.
+Flick uses the decoders built into Windows. JPEG, PNG, GIF (animated), BMP, TIFF, ICO, H.264, WMV and others always work. HEIC, HEVC, AV1, WebP, AVIF, JPEG XL and camera RAW need the matching extension from the Microsoft Store; many of them are preinstalled. Animated WebP only shows the first frame.
 
-## Formate
+## Why it is fast
 
-Flick benutzt die Decoder von Windows. JPEG, PNG, GIF (animiert), BMP, TIFF, ICO, H.264, WMV usw. gehen immer. HEIC, HEVC, AV1, WebP, AVIF, JPEG XL und Kamera-RAW brauchen die jeweilige Erweiterung aus dem Microsoft Store, viele sind vorinstalliert. Animiertes WebP zeigt nur das erste Bild.
+- Decoding runs in parallel with window and GPU startup.
+- JPEGs are scaled down to screen size while they are being decompressed; full resolution is only loaded when you zoom in.
+- Up to 8 files ahead in the scroll direction are kept ready on the GPU, for videos the first frame.
+- Videos use the hardware decoder and Direct3D 11. Nothing is drawn unless something changes.
 
-## Warum es schnell ist
-
-- Dekodiert wird parallel zum Start von Fenster und GPU.
-- JPEGs werden schon beim Entpacken auf Bildschirmgröße verkleinert; volle Auflösung erst beim Zoomen.
-- Die nächsten bis zu 8 Dateien in Scrollrichtung liegen fertig auf der GPU, von Videos das erste Bild.
-- Videos laufen über den Hardware-Decoder und Direct3D 11. Gezeichnet wird nur, wenn sich etwas ändert.
-
-## Bauen
+## Building from source
 
     rustup target add x86_64-pc-windows-gnu
     cargo build --release --target x86_64-pc-windows-gnu
 
-Unter Windows genügt `cargo build --release`. Zeitmessung: Umgebungsvariable `FLICK_LOG` auf einen Dateipfad setzen.
+On Windows, `cargo build --release` is enough. To measure timings, set the environment variable `FLICK_LOG` to a file path.
