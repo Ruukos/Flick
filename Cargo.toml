@@ -1,6 +1,6 @@
 [package]
 name = "flick"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 description = "Schneller, minimaler Foto- und Video-Viewer fuer Windows"
 

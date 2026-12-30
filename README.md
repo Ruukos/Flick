@@ -26,7 +26,7 @@ Flick is not code-signed, so Windows may show a "Windows protected your PC" warn
 | Click the picture | hide the gallery |
 | Drag the picture | move the window, or pan when zoomed in |
 | Drag the window edge | resize |
-| Ctrl + mouse wheel | zoom at the mouse position |
+| Ctrl + mouse wheel | smooth zoom at the mouse position |
 | Shift + mouse wheel | volume |
 | Alt + mouse wheel (video) | seek: up jumps forward, down jumps back, 2 seconds per notch |
 | Shift + middle click | mute / unmute |
@@ -44,7 +44,7 @@ The seek step can be set from 1 to 60 seconds: right-click, then "Seek step".
 
 All settings are remembered, as well as the size and position of the window.
 
-The window briefly fades in and out when opening and closing. This is skipped if animation effects are turned off in Windows.
+The window briefly fades in and out when opening and closing, and zooming glides to its target. Both are skipped if animation effects are turned off in Windows.
 
 ## Language
 

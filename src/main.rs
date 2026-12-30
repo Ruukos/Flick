@@ -149,6 +149,9 @@ struct App {
     last_nav: Option<Instant>,
     anim: (usize, Instant),
     zoom: f32,
+    /// Ziel von Zoom und Verschiebung. zoom und pan gleiten in step_zoom dorthin.
+    aim: (f32, (f32, f32)),
+    aim_at: Instant,
     pan: (f32, f32),
     wheel: i32,
     drag: Drag,
@@ -409,6 +412,7 @@ impl App {
         self.failed = false;
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
+        self.aim = (1.0, (0.0, 0.0));
         let scrub = self.strip.free();
         if !matches!(self.drag, Drag::Strip(..)) {
             self.drag = Drag::None;
@@ -573,12 +577,14 @@ impl App {
     fn zoom_at(&mut self, factor: f32, x: f32, y: f32) {
         let Some((w, h, _, video)) = self.content() else { return };
         let fit = self.fit(w, h, video);
-        let new = (self.zoom * factor).clamp(1.0, (8.0 / fit).max(1.0));
-        let k = new / self.zoom;
+        let (zoom, pan) = self.aim;
+        let mut new = (zoom * factor).clamp(1.0, (8.0 / fit).max(1.0));
+        if new < 1.001 {
+            new = 1.0;
+        }
+        let k = new / zoom;
         let (cx, cy) = (x - self.size.0 / 2.0, y - self.view_h() / 2.0);
-        self.pan = (cx - (cx - self.pan.0) * k, cy - (cy - self.pan.1) * k);
-        self.zoom = new;
-        self.clamp_pan();
+        self.zoom_to(new, (cx - (cx - pan.0) * k, cy - (cy - pan.1) * k));
         if new > 1.0 && self.kind == Kind::Image {
             self.cache.st.lock().unwrap().want_full = Some(self.path.clone());
             self.cache.wake();
@@ -586,12 +592,45 @@ impl App {
         self.dirty = true;
     }
 
+    fn zooming(&self) -> bool {
+        self.aim != (self.zoom, self.pan)
+    }
+
+    fn zoom_to(&mut self, zoom: f32, pan: (f32, f32)) {
+        if !self.zooming() {
+            self.aim_at = Instant::now();
+        }
+        self.aim = (zoom, pan);
+        if !animations() {
+            (self.zoom, self.pan) = self.aim;
+        }
+        self.clamp_pan();
+        self.dirty = true;
+    }
+
+    /// Naehert Zoom und Verschiebung dem Ziel an, der Punkt unter der Maus bleibt dabei stehen.
+    fn step_zoom(&mut self) -> bool {
+        if !self.zooming() {
+            return false;
+        }
+        let dt = self.aim_at.elapsed().as_secs_f32().min(0.034);
+        self.aim_at = Instant::now();
+        (self.zoom, self.pan) = glide(self.zoom, self.pan, self.aim, dt);
+        self.dirty = true;
+        self.zooming()
+    }
+
     fn clamp_pan(&mut self) {
         let Some((w, h, _, video)) = self.content() else { return };
-        let s = self.fit(w, h, video) * self.zoom;
+        let still = !self.zooming();
+        let s = self.fit(w, h, video) * self.aim.0;
         let mx = ((w * s - self.size.0) / 2.0).max(0.0);
         let my = ((h * s - self.view_h()) / 2.0).max(0.0);
-        self.pan = (self.pan.0.clamp(-mx, mx), self.pan.1.clamp(-my, my));
+        let p = self.aim.1;
+        self.aim.1 = (p.0.clamp(-mx, mx), p.1.clamp(-my, my));
+        if still {
+            self.pan = self.aim.1;
+        }
     }
 
     // ---------- Zeichnen ----------
@@ -603,7 +642,7 @@ impl App {
         }
         // Zielgroesse: nur so viele Pixel, wie wirklich zu sehen sind.
         let (nw, nh) = v.size;
-        let s = if self.zoom > 1.0 { 1.0 } else { (self.size.0.max(self.size.1) / nw.max(nh) as f32).min(1.0) };
+        let s = if self.zoom > 1.0 || self.aim.0 > 1.0 { 1.0 } else { (self.size.0.max(self.size.1) / nw.max(nh) as f32).min(1.0) };
         let (w, h) = (((nw as f32 * s) as u32).max(2), ((nh as f32 * s) as u32).max(2));
         if self.vsurf.as_ref().is_none_or(|x| (x.w, x.h) != (w, h)) {
             let desc = D3D11_TEXTURE2D_DESC {
@@ -688,10 +727,13 @@ impl App {
             };
             if let (Some((bmp, bw, bh)), Some((w, h, orient, video))) = (bmp, self.content()) {
                 let s = self.fit(w, h, video) * self.zoom;
-                let (dw, dh) = ((w * s).round(), (h * s).round());
-                // Auf ganze Pixel legen, damit 1:1 dekodierte Bilder scharf bleiben.
-                let x = ((self.size.0 - dw) / 2.0 + self.pan.0).round() + dw / 2.0;
-                let y = ((self.view_h() - dh) / 2.0 + self.pan.1).round() + dh / 2.0;
+                // Auf ganze Pixel legen, damit 1:1 dekodierte Bilder scharf bleiben. Waehrend des Zooms wuerde
+                // das Runden ruckeln.
+                let moving = self.zooming();
+                let px = |v: f32| if moving { v } else { v.round() };
+                let (dw, dh) = (px(w * s), px(h * s));
+                let x = px((self.size.0 - dw) / 2.0 + self.pan.0) + dw / 2.0;
+                let y = px((self.view_h() - dh) / 2.0 + self.pan.1) + dh / 2.0;
                 let (sx, sy) = if swapped(orient) { (dh / bw, dw / bh) } else { (dw / bw, dh / bh) };
                 let (m11, m12, m21, m22) = match orient {
                     2 => (-1.0, 0.0, 0.0, 1.0),
@@ -711,7 +753,7 @@ impl App {
                     m31: x,
                     m32: y,
                 });
-                let exact = (sx - 1.0).abs() < 1e-3 && (sy - 1.0).abs() < 1e-3;
+                let exact = !moving && (sx - 1.0).abs() < 1e-3 && (sy - 1.0).abs() < 1e-3;
                 let mode = if exact || sx >= 3.0 {
                     D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
                 } else if self.vsurf.is_some() {
@@ -1421,6 +1463,12 @@ impl App {
     }
 
     fn wheel(&mut self, delta: i32, x: i32, y: i32) {
+        // Der Zoom folgt auch Teilschritten direkt, alles andere braucht ganze Rasten.
+        let input = keys::mods() | keys::WHEEL;
+        if self.panel.is_none() && !self.over_volume(x, y) && self.keys.find(input) == Some(Action::WheelZoom) {
+            self.wheel = 0;
+            return self.zoom_at(1.25f32.powf(delta as f32 / 120.0), x as f32, y as f32);
+        }
         // Kleine Schritte (Touchpad, hochaufloesende Raeder) sammeln, bis eine Raste voll ist.
         if self.wheel.signum() != delta.signum() {
             self.wheel = 0;
@@ -1431,7 +1479,6 @@ impl App {
             return;
         }
         self.wheel -= n * 120;
-        let input = keys::mods() | keys::WHEEL;
         if self.panel.is_some() {
             return self.panel_input(input);
         }
@@ -1440,7 +1487,6 @@ impl App {
             Some(Action::WheelBrowse) => self.navigate(-n),
             Some(Action::WheelVolume) => self.change_volume(n * 5),
             Some(Action::WheelSeek) => self.seek_by(n),
-            Some(Action::WheelZoom) => self.zoom_at(1.25f32.powi(n), x as f32, y as f32),
             _ => {}
         }
     }
@@ -1629,7 +1675,7 @@ impl App {
             Drag::Strip(..) => self.drag_strip(x),
             // Nicht gezoomt: am Bild laesst sich das ganze Fenster verschieben.
             Drag::Press(px, py) | Drag::Dismiss(px, py)
-                if self.zoom <= 1.0 && !self.full && ((x - px).abs() > 4 || (y - py).abs() > 4) => {
+                if self.aim.0 <= 1.0 && !self.full && ((x - px).abs() > 4 || (y - py).abs() > 4) => {
                 self.drag = Drag::None;
                 unsafe {
                     let _ = ReleaseCapture();
@@ -1639,7 +1685,7 @@ impl App {
                     let _ = PostMessageW(Some(self.hwnd), WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), l);
                 }
             }
-            Drag::Press(px, py) | Drag::Dismiss(px, py) if self.zoom > 1.0 && ((x - px).abs() > 3 || (y - py).abs() > 3) => {
+            Drag::Press(px, py) | Drag::Dismiss(px, py) if self.aim.0 > 1.0 && ((x - px).abs() > 3 || (y - py).abs() > 3) => {
                 self.drag = Drag::Pan(px, py);
                 self.mouse_move_pan(x, y);
             }
@@ -1654,7 +1700,9 @@ impl App {
 
     fn mouse_move_pan(&mut self, x: i32, y: i32) {
         if let Drag::Pan(px, py) = self.drag {
-            self.pan = (self.pan.0 + (x - px) as f32, self.pan.1 + (y - py) as f32);
+            let (dx, dy) = ((x - px) as f32, (y - py) as f32);
+            self.pan = (self.pan.0 + dx, self.pan.1 + dy);
+            self.aim.1 = (self.aim.1 .0 + dx, self.aim.1 .1 + dy);
             self.drag = Drag::Pan(x, y);
             self.clamp_pan();
             self.dirty = true;
@@ -1690,10 +1738,8 @@ impl App {
             post(self.hwnd, WM_FULLSCREEN);
         } else if double && self.kind == Kind::Image {
             // Doppelklick: Originalgroesse und zurueck.
-            if self.zoom > 1.0 {
-                self.zoom = 1.0;
-                self.pan = (0.0, 0.0);
-                self.dirty = true;
+            if self.aim.0 > 1.0 {
+                self.zoom_to(1.0, (0.0, 0.0));
             } else if let Some((w, h, _, v)) = self.content() {
                 self.zoom_at(1.0 / self.fit(w, h, v), x as f32, y as f32);
             }
@@ -1751,6 +1797,9 @@ impl App {
         self.update_video();
         self.update_anim();
         if self.step_fade() {
+            need(Duration::ZERO);
+        }
+        if self.step_zoom() {
             need(Duration::ZERO);
         }
         if self.step_buttons() {
@@ -1833,6 +1882,22 @@ struct Seek {
     at: Instant,
     /// Waehrend des Sprungs kam ein neues Ziel dazu.
     more: bool,
+}
+
+type Pan = (f32, f32);
+
+/// Ein Schritt des weichen Zooms. Der Zoom laeuft gleichmaessig in Prozent, die Verschiebung im selben
+/// Verhaeltnis mit, sonst wandert der Punkt unter der Maus.
+fn glide(zoom: f32, pan: Pan, aim: (f32, Pan), dt: f32) -> (f32, Pan) {
+    let left = (aim.0 / zoom).ln();
+    let off = (aim.1 .0 - pan.0, aim.1 .1 - pan.1);
+    if left.abs() < 5e-4 && off.0.abs() < 0.5 && off.1.abs() < 0.5 {
+        return aim;
+    }
+    let a = 1.0 - (-dt * 18.0).exp();
+    let new = zoom * (left * a).exp();
+    let f = if left.abs() < 5e-4 { a } else { (new - zoom) / (aim.0 - zoom) };
+    (new, (pan.0 + off.0 * f, pan.1 + off.1 * f))
 }
 
 /// Zeit als 1:05 oder 1:02:05.
@@ -2325,6 +2390,8 @@ fn run() -> Result<()> {
             last_nav: None,
             anim: (0, now),
             zoom: 1.0,
+            aim: (1.0, (0.0, 0.0)),
+            aim_at: Instant::now(),
             pan: (0.0, 0.0),
             wheel: 0,
             drag: Drag::None,
@@ -2453,6 +2520,23 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zoom_haelt_den_punkt_unter_der_maus() {
+        // Anker 300/-200, von 1 auf 3: pan = c - (c - pan) * k
+        let c = (300.0f32, -200.0f32);
+        let aim = (3.0, (c.0 - c.0 * 3.0, c.1 - c.1 * 3.0));
+        let (mut z, mut p, mut n) = (1.0, (0.0, 0.0), 0);
+        while (z, p) != aim {
+            let old = z;
+            (z, p) = super::glide(z, p, aim, 1.0 / 60.0);
+            assert!(z > old || (z, p) == aim);
+            assert!(((c.0 - p.0) / z - c.0).abs() < 0.5 && ((c.1 - p.1) / z - c.1).abs() < 0.5, "{z} {p:?}");
+            n += 1;
+            assert!(n < 60);
+        }
+        assert!(n > 5);
+    }
+
     #[test]
     fn zeitangabe() {
         assert_eq!(super::clock(-1.0), "0:00");
