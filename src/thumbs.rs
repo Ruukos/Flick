@@ -77,6 +77,14 @@ impl Thumbs {
         self.cv.notify_all();
     }
 
+    /// Geaenderte Dateien brauchen eine neue Vorschau.
+    pub fn forget(&self, paths: &[PathBuf]) {
+        let mut st = self.st.lock().unwrap();
+        for p in paths {
+            st.map.remove(p);
+        }
+    }
+
     /// Textur und Zeitpunkt der Fertigstellung, falls vorhanden.
     pub fn get(&self, p: &Path) -> Option<(ID3D11Texture2D, Instant)> {
         match self.st.lock().unwrap().map.get(p) {
@@ -158,7 +166,9 @@ impl Thumbs {
     /// Quadratische Vorschau ohne runde Ecken, dazu der Name der Quelle fuers Protokoll.
     fn pixels(&self, dec: &Decoder, it: &Item) -> (Result<Vec<u8>>, &'static str) {
         let disk = self.disk.get_or_init(|| Disk::start().map(Mutex::new)).as_ref();
-        let key = disk::key(it, self.size);
+        // Ohne Aenderungszeit (Liste noch nicht gelesen) waere der Schluessel falsch.
+        let stamped = if it.mtime == 0 { crate::shell::item_now(it.path.clone()) } else { None };
+        let key = disk::key(stamped.as_ref().unwrap_or(it), self.size);
         if let Some(d) = disk {
             let hit = d.lock().unwrap().get(key);
             if let Some(px) = hit.and_then(|b| dec.unpack(&b, self.size).ok()) {

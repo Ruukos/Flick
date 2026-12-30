@@ -19,7 +19,7 @@ Flick is not code-signed, so Windows may show a "Windows protected your PC" warn
 |--|--|
 | Mouse wheel | next / previous file, the gallery fades in while you scroll |
 | Middle click (outside the gallery) | close |
-| Right-click | menu: sorting, gallery, background, seek step, repeat, mute, full screen, key bindings |
+| Right-click | menu: open with, copy file, copy image, show in Explorer, sorting, gallery, background, seek step, repeat, mute, full screen, key bindings |
 | Click a gallery thumbnail | jump to that file |
 | Drag the gallery with the left button | flick through it with momentum; the faster the swipe and the larger the folder, the further it goes |
 | Middle click on the gallery | auto-scroll: move the mouse left or right to set speed and direction, click again to stop |
@@ -41,6 +41,8 @@ Keyboard: left/right arrow or `A`/`D` to browse, Home/End to jump to the first o
 Keys, mouse buttons and wheel combinations can be changed: right-click, then "Key bindings …". Click a field and press the new input, or right-click a field to clear it. Each input can only be used once.
 
 The seek step can be set from 1 to 60 seconds: right-click, then "Seek step".
+
+"Copy file" works like Ctrl+C in Explorer. "Copy image" puts the picture itself on the clipboard at full resolution, ready to paste into Paint or a chat. If you edit the current file in another program, Flick reloads it when you come back.
 
 All settings are remembered, as well as the size and position of the window.
 

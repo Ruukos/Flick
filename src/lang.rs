@@ -43,6 +43,14 @@ const TABLE: &[(&str, &str)] = &[
     ("Acryl stark", "Strong acrylic"),
     ("Tastenbelegung …", "Key bindings …"),
     ("Im Explorer anzeigen", "Show in Explorer"),
+    ("Öffnen mit", "Open with"),
+    ("Andere App auswählen …", "Choose another app …"),
+    ("Datei kopieren", "Copy file"),
+    ("Bild kopieren", "Copy image"),
+    ("Datei kopiert", "File copied"),
+    ("Bild kopiert", "Image copied"),
+    ("Kopieren fehlgeschlagen", "Copying failed"),
+    ("Öffnen fehlgeschlagen", "Opening failed"),
     // Aktionen
     ("Blättern", "Browse"),
     ("Lautstärke", "Volume"),
@@ -129,6 +137,7 @@ mod tests {
             include_str!("keys.rs"),
             include_str!("shell.rs"),
             include_str!("dates.rs"),
+            include_str!("clip.rs"),
         ];
         let mut n = 0;
         for s in src {

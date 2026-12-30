@@ -2,6 +2,7 @@
 //! Flick: Foto- und Video-Viewer. Mausrad blaettert, Mittelklick schliesst.
 mod backdrop;
 mod cache;
+mod clip;
 mod dates;
 mod decode;
 mod disk;
@@ -56,6 +57,8 @@ const WM_FULLSCREEN: u32 = WM_APP + 5;
 const WM_MENU: u32 = WM_APP + 6;
 /// Ausblenden ist fertig, jetzt wirklich beenden.
 const WM_DONE: u32 = WM_APP + 7;
+/// Bild kopieren ist fertig, wparam = Erfolg.
+pub const WM_COPIED: u32 = WM_APP + 8;
 /// Haelt Video und Animationen am Laufen, waehrend Windows das Fenster verschiebt oder ein Menue zeigt.
 const TICK: usize = 1;
 /// Beendet auch dann, wenn beim Ausblenden nicht mehr gezeichnet wird (z. B. minimiert).
@@ -182,6 +185,8 @@ struct App {
     thumb_range: std::ops::Range<usize>,
     /// Kopie der Liste, damit das Zeichnen keine Sperre braucht.
     list: Arc<Vec<Item>>,
+    /// Gezeigte Datei, als zuletzt ein anderes Programm in den Vordergrund kam.
+    left: Option<Item>,
     cur: usize,
     list_gen: usize,
     origin: usize,
@@ -388,12 +393,50 @@ impl App {
             st.cur = i;
         }
         log(|| format!("Liste: {} Dateien, Position {}", list.len(), i + 1));
+        // In einem anderen Programm bearbeitete Dateien neu laden.
+        let old: HashMap<&PathBuf, (u64, u64)> = self.list.iter().map(|i| (&i.path, (i.mtime, i.size))).collect();
+        let changed: Vec<PathBuf> = (list.iter())
+            .filter(|i| i.path != self.path && old.get(&i.path).is_some_and(|&o| o.0 != 0 && o != (i.mtime, i.size)))
+            .map(|i| i.path.clone())
+            .collect();
+        drop(old);
+        self.forget(&changed);
         self.list = Arc::new(list);
         self.cur = i;
         self.strip.jump(i);
         self.thumb_range = 0..0;
         self.cache.wake();
         self.dirty = true;
+    }
+
+    /// Verwirft alles, was von diesen Dateien im Speicher liegt.
+    fn forget(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        log(|| format!("geaendert: {paths:?}"));
+        self.thumbs.forget(paths);
+        let mut st = self.cache.st.lock().unwrap();
+        for p in paths {
+            st.slots.remove(p);
+            self.thumb_bmps.remove(p);
+        }
+    }
+
+    /// Beim Wechsel in ein anderes Programm den Stand der Datei merken, bei der Rueckkehr vergleichen.
+    fn check_file(&mut self, back: bool) {
+        let now = shell::item_now(self.path.clone());
+        if !back {
+            self.left = now;
+            return;
+        }
+        let (Some(a), Some(b)) = (self.left.take(), now) else { return };
+        if a.path == b.path && b.size > 0 && (a.mtime, a.size) != (b.mtime, b.size) {
+            self.forget(&[b.path]);
+            self.reload_list();
+            self.enter();
+            self.cache.wake();
+        }
     }
 
     fn reload_list(&mut self) {
@@ -1593,6 +1636,15 @@ impl App {
                 self.desc = cmd == CMD_DESC;
                 self.reload_list();
             }
+            CMD_COPY_FILE => {
+                let ok = clip::copy_file(&self.path);
+                log(|| format!("Datei kopiert: {ok:?}"));
+                self.toast(if ok.is_ok() { tr("Datei kopiert").into() } else { tr("Kopieren fehlgeschlagen").into() });
+            }
+            CMD_COPY_IMAGE => {
+                clip::copy_image(self.cache, self.path.clone(), self.anim.0, self.hwnd.0 as usize);
+                return;
+            }
             CMD_KEYS => {
                 self.open_panel();
                 return;
@@ -1870,10 +1922,14 @@ const CMD_REVEAL: usize = 5;
 const CMD_FULL: usize = 6;
 const CMD_CLOSE: usize = 7;
 const CMD_KEYS: usize = 8;
+const CMD_COPY_FILE: usize = 9;
+const CMD_COPY_IMAGE: usize = 10;
+const CMD_OPEN_OTHER: usize = 11;
 const CMD_STEP: usize = 50;
 const CMD_SORT: usize = 100;
 const CMD_BACK: usize = 200;
 const CMD_STRIP: usize = 300;
+const CMD_OPEN: usize = 400;
 
 /// Waehlbare Spulschritte in Sekunden.
 const STEPS: [u32; 8] = [1, 2, 3, 5, 10, 15, 30, 60];
@@ -1962,6 +2018,7 @@ unsafe fn show_menu(hwnd: HWND, p: *mut App) -> Result<()> {
     let sub = |m: HMENU, s: HMENU, text: &str| AppendMenuW(m, MF_POPUP, s.0 as usize, &HSTRING::from(text));
     let line = |m: HMENU| AppendMenuW(m, MF_SEPARATOR, 0, None);
 
+    let open = CreatePopupMenu()?;
     let (menu, step, sort, back, gal) = (CreatePopupMenu()?, CreatePopupMenu()?, CreatePopupMenu()?, CreatePopupMenu()?, CreatePopupMenu()?);
     {
         let a = &*p;
@@ -1987,6 +2044,16 @@ unsafe fn show_menu(hwnd: HWND, p: *mut App) -> Result<()> {
         for (i, s) in STEPS.iter().enumerate() {
             add(step, CMD_STEP + i, &format!("{s} s"), *s == a.seek_step)?;
         }
+        // Platzhalter, sonst klappt das Untermenue nicht auf. Gefuellt wird es in WM_INITMENUPOPUP.
+        add(open, CMD_OPEN_OTHER, tr("Andere App auswählen …"), false)?;
+        clip::prepare(open, a.path.clone());
+        sub(menu, open, tr("Öffnen mit"))?;
+        add(menu, CMD_COPY_FILE, tr("Datei kopieren"), false)?;
+        if a.kind == Kind::Image {
+            add(menu, CMD_COPY_IMAGE, tr("Bild kopieren"), false)?;
+        }
+        add(menu, CMD_REVEAL, tr("Im Explorer anzeigen"), false)?;
+        line(menu)?;
         sub(menu, sort, tr("Sortieren nach"))?;
         sub(menu, gal, tr("Galerie"))?;
         sub(menu, back, tr("Hintergrund"))?;
@@ -1998,16 +2065,34 @@ unsafe fn show_menu(hwnd: HWND, p: *mut App) -> Result<()> {
         add(menu, CMD_FULL, &key(tr("Vollbild"), Action::Fullscreen), a.full)?;
         line(menu)?;
         add(menu, CMD_KEYS, tr("Tastenbelegung …"), false)?;
-        add(menu, CMD_REVEAL, tr("Im Explorer anzeigen"), false)?;
         add(menu, CMD_CLOSE, &key(tr("Schließen"), Action::Close), false)?;
     }
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     SetTimer(Some(hwnd), TICK, 10, None);
     let c = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None);
-    let _ = KillTimer(Some(hwnd), TICK);
     let _ = DestroyMenu(menu);
-    (*p).command(c.0 as usize);
+    let c = c.0 as usize;
+    if c == CMD_OPEN_OTHER || c >= CMD_OPEN {
+        // Im Vollbild laege das andere Programm hinter Flick, und ein Video soll nicht weiterlaufen.
+        if (*p).full {
+            toggle_fullscreen(hwnd, p);
+        }
+        if (*p).video.as_ref().is_some_and(|v| !v.engine.IsPaused().as_bool()) {
+            (*p).toggle_pause();
+        }
+        let path = (*p).path.clone();
+        let r = if c >= CMD_OPEN { clip::open_with(c - CMD_OPEN) } else { clip::open_dialog(hwnd, &path) };
+        log(|| format!("Oeffnen mit: {r:?}"));
+        // Abgebrochen ist kein Fehler.
+        if r.is_err_and(|e| e.code() != ERROR_CANCELLED.to_hresult()) {
+            (*p).toast(tr("Öffnen fehlgeschlagen").into());
+        }
+    } else {
+        (*p).command(c);
+    }
+    clip::done();
+    let _ = KillTimer(Some(hwnd), TICK);
     Ok(())
 }
 
@@ -2089,6 +2174,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         _ if p.is_null() => return DefWindowProcW(hwnd, msg, w, l),
         WM_FULLSCREEN => {
             toggle_fullscreen(hwnd, p);
+            return LRESULT(0);
+        }
+        WM_INITMENUPOPUP => {
+            clip::fill(HMENU(w.0 as _), CMD_OPEN, CMD_OPEN_OTHER);
             return LRESULT(0);
         }
         WM_MENU => {
@@ -2192,6 +2281,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             app.mouse = (-1, -1);
             app.update_bar();
         }
+        WM_COPIED => app.toast(if w.0 != 0 { tr("Bild kopiert").into() } else { tr("Kopieren fehlgeschlagen").into() }),
+        WM_ACTIVATEAPP => app.check_file(w.0 != 0),
         WM_THUMB => app.dirty |= app.strip.alpha > 0.0,
         WM_MOUSEMOVE => app.mouse_move(xy(l).0, xy(l).1),
         WM_KEYDOWN => {
@@ -2236,6 +2327,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             app.save();
             app.video = None;
             let _ = ShowWindow(hwnd, SW_HIDE);
+            clip::finish();
             ExitProcess(0);
         }
         _ => return DefWindowProcW(hwnd, msg, w, l),
@@ -2418,6 +2510,7 @@ fn run() -> Result<()> {
             thumbs: Thumbs::start(cache, hw, (BIG * dpi).round() as u32),
             thumb_bmps: HashMap::new(),
             thumb_range: 0..0,
+            left: None,
             list,
             cur: 0,
             list_gen: 0,
@@ -2514,7 +2607,9 @@ fn run() -> Result<()> {
 fn main() {
     let _ = START.set(Instant::now());
     std::panic::set_hook(Box::new(|i| log(|| format!("PANIC {i}"))));
-    if let Err(e) = run() {
+    let r = run();
+    clip::finish();
+    if let Err(e) = r {
         log(|| format!("Abbruch: {e}"));
         let t = HSTRING::from(format!("{}\n{}", tr("Flick konnte nicht starten:"), e.message()));
         unsafe { MessageBoxW(None, &t, w!("Flick"), MB_ICONERROR) };

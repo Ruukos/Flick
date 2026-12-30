@@ -76,6 +76,13 @@ pub fn item(p: PathBuf) -> Option<Item> {
     Some(Item { path: p, kind, mtime: 0, size: 0, taken: None })
 }
 
+/// Wie item, aber mit Zeit und Groesse von der Festplatte.
+pub fn item_now(p: PathBuf) -> Option<Item> {
+    use std::os::windows::fs::MetadataExt;
+    let m = std::fs::metadata(&p).ok()?;
+    Some(Item { mtime: m.last_write_time(), size: m.file_size(), ..item(p)? })
+}
+
 /// Alle Medien im Ordner, noch unsortiert. Zeit und Groesse liefert Windows beim Auflisten gratis mit.
 pub fn folder_items(dir: &Path) -> Vec<Item> {
     use std::os::windows::fs::MetadataExt;
