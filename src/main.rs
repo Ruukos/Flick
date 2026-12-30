@@ -217,6 +217,10 @@ struct App {
     hdr_monitor: Option<(HMONITOR, bool)>,
     /// Die HDR-Ebene liess sich nicht anlegen, dann bleibt es bei der Umrechnung.
     hdr_broken: bool,
+    /// Beim Start laeuft die Abfrage des Monitors neben dem Dekodieren her.
+    hdr_check: Option<std::thread::JoinHandle<(isize, bool)>>,
+    /// Im Ordner liegen Bilder, die HDR sein koennten.
+    hdr_folder: bool,
     full: bool,
     restore: RECT,
     tracking: bool,
@@ -433,8 +437,7 @@ impl App {
         let Some(i) = list.iter().position(|i| i.path == self.path) else { return };
         {
             let mut st = self.cache.st.lock().unwrap();
-            st.list = list.clone();
-            st.cur = i;
+            st.set_list(list.clone(), i);
         }
         log(|| format!("Liste: {} Dateien, Position {}", list.len(), i + 1));
         // In einem anderen Programm bearbeitete Dateien neu laden.
@@ -446,6 +449,7 @@ impl App {
         drop(old);
         self.info = None;
         self.forget(&changed);
+        self.hdr_folder = list.iter().any(|i| hdr::likely(&i.path));
         self.list = Arc::new(list);
         self.cur = i;
         self.strip.jump(i);
@@ -789,6 +793,9 @@ impl App {
         if self.gfx.dcomp.is_none() || self.hdr_broken {
             return false;
         }
+        if let Some((m, on)) = self.hdr_check.take().and_then(|t| t.join().ok()) {
+            self.hdr_monitor = Some((HMONITOR(m as _), on));
+        }
         let m = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
         match self.hdr_monitor {
             Some((known, on)) if known == m => on,
@@ -800,20 +807,37 @@ impl App {
         }
     }
 
+    fn hdr_layer(&mut self) -> Result<&mut hdr::Layer> {
+        if self.hdr.is_none() {
+            let dcomp = self.gfx.dcomp.as_ref().ok_or(Error::from(E_FAIL))?;
+            let size = (self.size.0 as u32, self.size.1 as u32);
+            let t = Instant::now();
+            self.hdr = Some(hdr::Layer::new(&self.gfx.dev, &self.gfx.d2d, dcomp, size)?);
+            log(|| format!("HDR-Ebene angelegt in {:?}", t.elapsed()));
+        }
+        self.hdr.as_mut().ok_or(Error::from(E_FAIL))
+    }
+
+    fn hdr_failed(&mut self, e: Error) {
+        log(|| format!("HDR-Ebene: {e}"));
+        self.hdr = None;
+        self.hdr_broken = true;
+    }
+
+    /// Gerade ist nichts in HDR zu sehen: Ebene leer bereithalten, solange der Ordner HDR-Bilder haben kann.
+    fn rest_hdr(&mut self) {
+        if !self.hdr_folder || !self.hdr_ready() {
+            self.hdr = None;
+        } else if let Err(e) = self.hdr_layer().and_then(|l| l.clear()) {
+            self.hdr_failed(e);
+        }
+    }
+
     /// Zeichnet das Bild in die HDR-Ebene. Liefert false, wenn die normale Darstellung einspringen muss.
     fn show_hdr(&mut self, tex: &ID3D11Texture2D, look: hdr::Look) -> bool {
         let size = (self.size.0 as u32, self.size.1 as u32);
-        let mut go = || -> Result<()> {
-            if self.hdr.is_none() {
-                let dcomp = self.gfx.dcomp.as_ref().ok_or(Error::from(E_FAIL))?;
-                self.hdr = Some(hdr::Layer::new(&self.gfx.dev, &self.gfx.d2d, dcomp, size)?);
-            }
-            self.hdr.as_mut().map_or(Ok(()), |l| l.show(tex, size, look))
-        };
-        if let Err(e) = go() {
-            log(|| format!("HDR-Ebene: {e}"));
-            self.hdr = None;
-            self.hdr_broken = true;
+        if let Err(e) = self.hdr_layer().and_then(|l| l.show(tex, size, look)) {
+            self.hdr_failed(e);
         }
         self.hdr.is_some()
     }
@@ -959,7 +983,7 @@ impl App {
         }
         if !in_hdr {
             // Erst jetzt deckt die Oberflaeche wieder alles ab.
-            self.hdr = None;
+            self.rest_hdr();
         }
         if !self.first_present {
             self.first_present = true;
@@ -2791,6 +2815,9 @@ fn run() -> Result<()> {
         let (mut dx, mut dy) = (96, 96);
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         let dpi = dx as f32 / 96.0;
+        let at = mon.0 as isize;
+        let hdr_folder = hdr::likely(&first.path);
+        let hdr_check = hdr_folder.then(|| std::thread::spawn(move || (at, hdr::monitor_on(HMONITOR(at as _)))));
         let gfx = Gfx::new(cache, hwnd, w as u32, h as u32, dpi)?;
         let list = Arc::new(vec![first.clone()]);
         let back = setting(&BACKDROPS, w!("Background"));
@@ -2845,6 +2872,8 @@ fn run() -> Result<()> {
             hdr: None,
             hdr_monitor: None,
             hdr_broken: false,
+            hdr_check,
+            hdr_folder,
             info: None,
             info_busy: false,
             title: Title::new(shell::get_setting(w!("ShowName"), 1) != 0),
@@ -2903,6 +2932,10 @@ fn run() -> Result<()> {
             let have = a.shown.is_some() || a.vsurf.is_some() || a.failed;
             let late = START.get().is_some_and(|s| s.elapsed() > if a.kind == Kind::Video { WAIT_VIDEO } else { WAIT_IMAGE });
             if !visible && !have && !late {
+                // Die Zeit bis zum ersten Bild nutzen, damit es sofort in HDR kommt.
+                if a.hdr_folder && a.hdr.is_none() && a.hdr_check.as_ref().is_none_or(|t| t.is_finished()) {
+                    a.rest_hdr();
+                }
                 wait = Some(Duration::from_millis(5));
             } else {
                 if a.dirty {

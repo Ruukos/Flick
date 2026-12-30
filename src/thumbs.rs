@@ -178,7 +178,7 @@ impl Thumbs {
         // Ohne Aenderungszeit (Liste noch nicht gelesen) waere der Schluessel falsch.
         let stamped = if it.mtime == 0 { crate::shell::item_now(it.path.clone()) } else { None };
         // Windows schneidet bei HDR-Bildern alles Helle ab, auch in seinen Vorschaubildern.
-        let own = it.path.extension().is_some_and(|e| ["jxr", "wdp", "hdp"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+        let own = crate::hdr::likely(&it.path);
         let key = disk::key(stamped.as_ref().unwrap_or(it), self.size + if own { 10_000 } else { 0 });
         if let Some(d) = disk {
             let hit = d.lock().unwrap().get(key);

@@ -21,6 +21,8 @@ const WHITE: f32 = 203.0 / NITS;
 const KNEE: f32 = 0.75;
 /// Mehr als 10000 cd/m² kennt kein Format.
 const MAX: f32 = 125.0;
+/// MAX als halbe Gleitkommazahl.
+const TOP: u16 = 0x57d0;
 
 /// Pixel als halbe Gleitkommazahlen, RGBA, Alpha immer 1.
 pub struct Halves {
@@ -122,6 +124,17 @@ pub fn read(src: &[u8], l: Layout, from: (u32, u32), to: (u32, u32)) -> Halves {
     };
     rows(&mut px, tw * 4, |y, out| {
         if (w, h) == (tw, th) {
+            if l == Layout::Half(4) {
+                // Haeufigster Fall (Bildschirmfotos in Bildschirmgroesse): nur kopieren, Unbrauchbares ersetzen.
+                for (d, s) in out.chunks_exact_mut(4).zip(src[y * w * 8..].chunks_exact(8)) {
+                    for i in 0..3 {
+                        let h = u16::from_le_bytes([s[i * 2], s[i * 2 + 1]]);
+                        d[i] = if h & 0x7fff <= TOP { h } else { to_half(t[h as usize]) };
+                    }
+                    d[3] = 0x3c00;
+                }
+                return;
+            }
             for (x, d) in out.chunks_exact_mut(4).enumerate() {
                 put(d, l.get(src, y * w + x, t));
             }
@@ -162,7 +175,7 @@ fn brightest(p: &[u16], t: &[f32]) -> f32 {
 
 /// Nur jedes tausendste Pixel darf heller sein.
 fn peak(px: &[u16], t: &[f32]) -> f32 {
-    let step = (px.len() / 4 / 500_000).max(1);
+    let step = (px.len() / 4 / 100_000).max(1);
     let mut v: Vec<f32> = px.chunks_exact(4).step_by(step).map(|p| brightest(p, t)).collect();
     if v.is_empty() {
         return 0.0;
@@ -215,6 +228,11 @@ pub fn to_sdr(h: &Halves, w: u32) -> Vec<u8> {
     out
 }
 
+/// Koennte die Datei HDR enthalten?
+pub fn likely(p: &std::path::Path) -> bool {
+    p.extension().is_some_and(|e| ["jxr", "wdp", "hdp"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
 /// Laeuft der Monitor gerade im HDR-Modus?
 pub fn monitor_on(m: HMONITOR) -> bool {
     let find = || unsafe {
@@ -256,6 +274,7 @@ pub struct Layer {
     /// Gezeichnetes Bild, an seiner Textur erkannt.
     bmp: Option<(ID3D11Texture2D, ID2D1Bitmap1)>,
     last: Option<Look>,
+    attached: bool,
 }
 
 impl Drop for Layer {
@@ -321,14 +340,52 @@ impl Layer {
             let d2d = ui_d2d.GetDevice()?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let (root, back) = (dc.CreateVisual()?, dc.CreateVisual()?);
             back.SetContent(&swap)?;
-            let mut l = Layer { dc, window, ui, root, back, swap, d2d, size, bmp: None, last: None };
+            let mut l = Layer { dc, window, ui, root, back, swap, d2d, size, bmp: None, last: None, attached: false };
             l.make_target()?;
+            l.warm()?;
             Ok(l)
         }
     }
 
+    /// Zeichnet einmal unsichtbar, damit die Grafikkarte beim ersten echten Bild nichts mehr vorbereiten muss.
+    fn warm(&mut self) -> Result<()> {
+        let p = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: FORMAT, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        let px = [0u16; 16];
+        let b = unsafe { self.d2d.CreateBitmap(D2D_SIZE_U { width: 2, height: 2 }, Some(px.as_ptr() as _), 16, &p)? };
+        for mode in [D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR] {
+            paint(&self.d2d, &b, &Look { at: Matrix3x2::identity(), opacity: 1.0, mode })?;
+        }
+        self.last = Some(Look { at: Matrix3x2::identity(), opacity: 0.0, mode: D2D1_INTERPOLATION_MODE_LINEAR });
+        self.clear()
+    }
+
+    /// Leert die Ebene, laesst sie aber bereit. Der Monitor muss so zwischen zwei HDR-Bildern nicht umschalten.
+    pub fn clear(&mut self) -> Result<()> {
+        if self.last.is_none() && self.bmp.is_none() {
+            return Ok(());
+        }
+        unsafe {
+            self.d2d.BeginDraw();
+            self.d2d.Clear(Some(&D2D1_COLOR_F::default()));
+            self.d2d.EndDraw(None, None)?;
+            self.swap.Present(0, DXGI_PRESENT(0)).ok()?;
+        }
+        (self.bmp, self.last) = (None, None);
+        self.attach()
+    }
+
     /// Haengt die Ebene hinter die Oberflaeche. Erst nach dem ersten Bild, sonst blitzt sie leer auf.
-    fn attach(&self) -> Result<()> {
+    fn attach(&mut self) -> Result<()> {
+        if self.attached {
+            return Ok(());
+        }
+        self.attached = true;
+        crate::log(|| "HDR-Ebene bereit".into());
         unsafe {
             self.window.SetRoot(&self.root)?;
             self.root.AddVisual(&self.ui, false, None)?;
@@ -346,7 +403,6 @@ impl Layer {
     }
 
     pub fn show(&mut self, tex: &ID3D11Texture2D, size: (u32, u32), look: Look) -> Result<()> {
-        let first = self.last.is_none() && self.bmp.is_none();
         if size != self.size {
             unsafe {
                 self.d2d.SetTarget(None);
@@ -369,11 +425,7 @@ impl Layer {
         // Ohne Warten: den Takt gibt die Oberflaeche vor.
         unsafe { self.swap.Present(0, DXGI_PRESENT(0)).ok()? };
         self.last = Some(look);
-        if first {
-            self.attach()?;
-            crate::log(|| "HDR-Ebene aktiv".into());
-        }
-        Ok(())
+        self.attach()
     }
 }
 
@@ -392,6 +444,7 @@ mod tests {
         }
         assert_eq!((to_half(1.0), to_half(0.5), to_half(-2.0)), (0x3c00, 0x3800, 0xc000));
         assert_eq!(sane(f32::NAN), 0.0);
+        assert_eq!(to_half(MAX), TOP);
     }
 
     #[test]

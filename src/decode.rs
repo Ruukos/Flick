@@ -246,11 +246,16 @@ impl Decoder {
                 if let Some(l) = hdr::Layout::of(&frame.GetPixelFormat()?) {
                     let stride = w * l.bytes() as u32;
                     let mut buf = vec![0u8; stride as usize * h as usize];
+                    let t = std::time::Instant::now();
                     src.CopyPixels(std::ptr::null(), stride, &mut buf)?;
+                    let t1 = t.elapsed();
                     let hdr = hdr::read(&buf, l, (w, h), target);
                     drop(buf);
                     let (w, h) = target;
-                    return Ok(Raw { px: hdr::to_sdr(&hdr, w), w, h, full_w, full_h, orient, frames: vec![], hdr: Some(hdr) });
+                    let t2 = t.elapsed();
+                    let px = hdr::to_sdr(&hdr, w);
+                    crate::log(|| format!("JXR: entpackt {t1:?}, gelesen {:?}, umgerechnet {:?}", t2 - t1, t.elapsed() - t2));
+                    return Ok(Raw { px, w, h, full_w, full_h, orient, frames: vec![], hdr: Some(hdr) });
                 }
             }
 
