@@ -36,6 +36,17 @@ pub struct Picture {
     pub frames: Vec<Frame>,
 }
 
+/// Dekodierte Pixel (BGRA, vormultipliziert) vor dem Upload.
+pub struct Raw {
+    pub px: Vec<u8>,
+    pub w: u32,
+    pub h: u32,
+    pub full_w: u32,
+    pub full_h: u32,
+    pub orient: u8,
+    pub frames: Vec<Frame>,
+}
+
 impl Picture {
     pub fn is_full(&self) -> bool {
         self.w >= self.full_w.min(MAX_TEX) || self.h >= self.full_h.min(MAX_TEX)
@@ -81,13 +92,19 @@ impl Decoder {
     }
 
     pub fn load(&self, path: &Path, kind: Kind, screen: (u32, u32), full: bool) -> Result<Picture> {
+        let r = self.pixels(path, kind, screen, full)?;
+        let tex = self.upload(&r.px, r.w, r.h)?;
+        Ok(Picture { tex, w: r.w, h: r.h, full_w: r.full_w, full_h: r.full_h, orient: r.orient, frames: r.frames })
+    }
+
+    pub fn pixels(&self, path: &Path, kind: Kind, screen: (u32, u32), full: bool) -> Result<Raw> {
         match kind {
             Kind::Video => self.poster(path, screen),
             Kind::Image => self.image(path, screen, full),
         }
     }
 
-    fn upload(&self, px: &[u8], w: u32, h: u32) -> Result<ID3D11Texture2D> {
+    pub fn upload(&self, px: &[u8], w: u32, h: u32) -> Result<ID3D11Texture2D> {
         // Das Dekodieren laeuft schon, waehrend der Hauptthread noch die GPU initialisiert.
         let dev = self.dev.wait();
         let desc = D3D11_TEXTURE2D_DESC {
@@ -107,7 +124,7 @@ impl Decoder {
         t.ok_or_else(|| E_FAIL.into())
     }
 
-    fn image(&self, path: &Path, screen: (u32, u32), full: bool) -> Result<Picture> {
+    fn image(&self, path: &Path, screen: (u32, u32), full: bool) -> Result<Raw> {
         unsafe {
             let wp = wide(path);
             let dec = self.wic.CreateDecoderFromFilename(
@@ -174,8 +191,7 @@ impl Decoder {
             let (w, h) = target;
             let mut px = vec![0u8; w as usize * h as usize * 4];
             conv.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
-            let tex = self.upload(&px, w, h)?;
-            Ok(Picture { tex, w, h, full_w, full_h, orient, frames: vec![] })
+            Ok(Raw { px, w, h, full_w, full_h, orient, frames: vec![] })
         }
     }
 
@@ -251,7 +267,7 @@ impl Decoder {
     }
 
     /// Setzt alle Einzelbilder eines GIFs zu vollstaendigen Bildern zusammen.
-    unsafe fn gif(&self, dec: &IWICBitmapDecoder) -> Result<Picture> {
+    unsafe fn gif(&self, dec: &IWICBitmapDecoder) -> Result<Raw> {
         let n = dec.GetFrameCount()?;
         let g = dec.GetMetadataQueryReader().ok();
         let first = dec.GetFrame(0)?;
@@ -315,12 +331,12 @@ impl Decoder {
             }
         }
         let f0 = frames.first().ok_or(Error::from(E_FAIL))?;
-        let tex = self.upload(&f0.pixels, w, h)?;
-        Ok(Picture { tex, w, h, full_w: w, full_h: h, orient: 1, frames })
+        let px = f0.pixels.clone();
+        Ok(Raw { px, w, h, full_w: w, full_h: h, orient: 1, frames })
     }
 
     /// Erstes Bild eines Videos, damit beim Scrollen sofort etwas zu sehen ist.
-    fn poster(&self, path: &Path, screen: (u32, u32)) -> Result<Picture> {
+    fn poster(&self, path: &Path, screen: (u32, u32)) -> Result<Raw> {
         ensure_mf();
         unsafe {
             let mut a = None;
@@ -410,8 +426,7 @@ impl Decoder {
                 sc.CopyPixels(std::ptr::null(), tw * 4, &mut px)?;
                 px.chunks_exact_mut(4).for_each(|p| p[3] = 255);
             }
-            let tex = self.upload(&px, tw, th)?;
-            Ok(Picture { tex, w: tw, h: th, full_w: fw, full_h: fh, orient, frames: vec![] })
+            Ok(Raw { px, w: tw, h: th, full_w: fw, full_h: fh, orient, frames: vec![] })
         }
     }
 }

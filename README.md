@@ -6,18 +6,29 @@ Minimaler, schneller Foto- und Video-Viewer für Windows 10/11 (x64). Eine einze
 
 | Eingabe | Wirkung |
 |--|--|
-| Mausrad | nächste / vorherige Datei im Ordner |
+| Mausrad | nächste / vorherige Datei, die Galerie blendet sich dabei ein |
 | Mittelklick | schließen |
+| Rechtsklick | Menü: Sortierung, Galerie, Hintergrund, Wiederholung, Vollbild |
+| Klick auf ein Galeriebild | springt dorthin |
+| Ziehen am Bild | Fenster verschieben, gezoomt den Ausschnitt |
+| Ziehen am Fensterrand | Größe ändern |
 | Strg + Mausrad | an der Mausposition zoomen |
 | Umschalt + Mausrad | Lautstärke |
-| Linksklick auf ein Video | Pause / weiter |
+| Klick / Doppelklick auf ein Video | Pause / Vollbild |
 | Doppelklick auf ein Foto | 100 % / einpassen |
-| Ziehen mit links | gezoomtes Bild verschieben |
-| Maus an den unteren Rand | Zeitleiste, Klick oder Ziehen springt |
+| Maus an den unteren Rand | Galerie und bei Videos die Zeitleiste |
 
-Tastatur: Pfeil links/rechts blättert, Pos1/Ende springt, Pfeil hoch/runter Lautstärke, Leertaste Pause, `M` Ton aus, `R` Wiederholung, `Esc` schließt.
+Tastatur: Pfeil links/rechts blättert, Pos1/Ende springt, Pfeil hoch/runter Lautstärke, Leertaste Pause, `M` Ton aus, `R` Wiederholung, `F11` oder Eingabe Vollbild, `Esc` verlässt das Vollbild und schließt.
 
-Videos laufen standardmäßig in Schleife. Lautstärke, Stummschaltung und Wiederholung werden gemerkt.
+Alle Einstellungen sowie Lage und Größe des Fensters werden gemerkt.
+
+## Sortierung
+
+Standard ist das Aufnahmedatum, neueste zuerst. Es kommt aus den Dateien selbst (EXIF, MP4/MOV); fehlt es, zählt das Änderungsdatum. Zur Wahl stehen außerdem Änderungsdatum, Name, Größe, Typ und „Wie im Explorer“, jeweils auf- oder absteigend.
+
+## Hintergrund
+
+Acryl (ab Windows 11 22H2), Transparent oder Schwarz. Zeigt sich das Acryl nicht, hilft „Acryl (Alternative)“. Windows schaltet Acryl ab, wenn die Transparenzeffekte ausgeschaltet sind oder der Energiesparmodus läuft.
 
 ## Einrichten
 

@@ -1,15 +1,23 @@
 #![windows_subsystem = "windows"]
 //! Flick: Foto- und Video-Viewer. Mausrad blaettert, Mittelklick schliesst.
+mod backdrop;
 mod cache;
+mod dates;
 mod decode;
 mod shell;
+mod strip;
+mod thumbs;
 mod video;
 
+use backdrop::{Backdrop, BACKDROPS};
 use cache::{Cache, Slot};
 use decode::{swapped, Picture};
-use shell::Kind;
+use shell::{Item, Kind, SortKey, SORTS};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
+use strip::{Mode, Strip, BIG, MODES};
+use thumbs::Thumbs;
 use std::time::{Duration, Instant};
 use video::Video;
 use windows::core::*;
@@ -18,6 +26,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -27,6 +36,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -35,6 +45,11 @@ use windows_numerics::{Matrix3x2, Vector2};
 pub const WM_READY: u32 = WM_APP + 1;
 pub const WM_MEDIA: u32 = WM_APP + 2;
 const WM_LIST: u32 = WM_APP + 3;
+pub const WM_THUMB: u32 = WM_APP + 4;
+const WM_FULLSCREEN: u32 = WM_APP + 5;
+const WM_MENU: u32 = WM_APP + 6;
+/// Haelt Video und Animationen am Laufen, waehrend Windows das Fenster verschiebt oder ein Menue zeigt.
+const TICK: usize = 1;
 
 /// Bei schnellem Scrollen startet die Wiedergabe erst nach kurzer Ruhe, das Standbild ist sofort da.
 const SETTLE: Duration = Duration::from_millis(120);
@@ -57,7 +72,11 @@ pub fn log(msg: impl FnOnce() -> String) {
 
 struct Gfx {
     #[allow(dead_code)] // haelt den Backbuffer fuer D2D am Leben
-    target: ID2D1Bitmap1,
+    target: Option<ID2D1Bitmap1>,
+    #[allow(dead_code)] // haelt die Verbindung zum Fenster
+    dcomp: Option<(IDCompositionDevice, IDCompositionTarget, IDCompositionVisual)>,
+    /// Kann der Hintergrund durchscheinen?
+    alpha: bool,
     ctx: ID3D11DeviceContext,
     d2d: ID2D1DeviceContext,
     swap: IDXGISwapChain1,
@@ -87,6 +106,8 @@ struct VideoSurface {
 enum Drag {
     None,
     Press(i32, i32),
+    /// Klick in die Galerie, soll nichts weiter ausloesen.
+    Strip,
     Pan(i32, i32),
     Seek,
 }
@@ -123,6 +144,21 @@ struct App {
     dirty: bool,
     first_present: bool,
     nav_logged: bool,
+    strip: Strip,
+    thumbs: &'static Thumbs,
+    thumb_bmps: HashMap<PathBuf, ID2D1Bitmap1>,
+    thumb_range: std::ops::Range<usize>,
+    /// Kopie der Liste, damit das Zeichnen keine Sperre braucht.
+    list: Arc<Vec<Item>>,
+    cur: usize,
+    list_gen: usize,
+    origin: usize,
+    sort: SortKey,
+    desc: bool,
+    backdrop: Backdrop,
+    full: bool,
+    restore: RECT,
+    tracking: bool,
 }
 
 fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
@@ -171,57 +207,97 @@ impl Gfx {
 
             let dxgi: IDXGIDevice1 = dev.cast()?;
             let fac: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-            let swap = fac.CreateSwapChainForHwnd(
-                &dev,
-                hwnd,
-                &DXGI_SWAP_CHAIN_DESC1 {
-                    Width: w,
-                    Height: h,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: 2,
-                    Scaling: DXGI_SCALING_NONE,
-                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                    AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                    ..Default::default()
-                },
-                None,
-                None,
-            )?;
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: w,
+                Height: h,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                ..Default::default()
+            };
+            // DirectComposition erlaubt durchscheinende Pixel. Sonst deckend direkt ins Fenster.
+            let comp = || -> Result<(IDXGISwapChain1, (IDCompositionDevice, IDCompositionTarget, IDCompositionVisual))> {
+                let dc: IDCompositionDevice = DCompositionCreateDevice(&dxgi.cast::<IDXGIDevice>()?)?;
+                let sw = fac.CreateSwapChainForComposition(&dev, &desc, None)?;
+                let t = dc.CreateTargetForHwnd(hwnd, true)?;
+                let v = dc.CreateVisual()?;
+                v.SetContent(&sw)?;
+                t.SetRoot(&v)?;
+                dc.Commit()?;
+                Ok((sw, (dc, t, v)))
+            };
+            let (swap, dcomp) = match comp() {
+                Ok((s, d)) => (s, Some(d)),
+                Err(e) => {
+                    log(|| format!("ohne DirectComposition: {e}"));
+                    desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+                    desc.Scaling = DXGI_SCALING_NONE;
+                    (fac.CreateSwapChainForHwnd(&dev, hwnd, &desc, None, None)?, None)
+                }
+            };
+            let alpha = dcomp.is_some();
             let _ = dxgi.SetMaximumFrameLatency(1);
             let _ = fac.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
             let f: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)?;
             let d2d = f.CreateDevice(&dxgi.cast::<IDXGIDevice>()?)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            let target = d2d.CreateBitmapFromDxgiSurface(
-                &swap.GetBuffer::<IDXGISurface>(0)?,
+            d2d.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let brush = d2d.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let text = text_format(&dwrite, dpi)?;
+            let mut g = Gfx { target: None, dcomp, alpha, ctx, d2d, swap, brush, text, dwrite, mgr: None, dev };
+            g.make_target()?;
+            Ok(g)
+        }
+    }
+
+    fn make_target(&mut self) -> Result<()> {
+        let mode = if self.alpha { D2D1_ALPHA_MODE_PREMULTIPLIED } else { D2D1_ALPHA_MODE_IGNORE };
+        unsafe {
+            let target = self.d2d.CreateBitmapFromDxgiSurface(
+                &self.swap.GetBuffer::<IDXGISurface>(0)?,
                 Some(&D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: mode },
                     dpiX: 96.0,
                     dpiY: 96.0,
                     bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                     ..Default::default()
                 }),
             )?;
-            d2d.SetTarget(&target);
-            d2d.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            let brush = d2d.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)?;
-            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let text = dwrite.CreateTextFormat(
-                w!("Segoe UI"),
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                15.0 * dpi,
-                w!("de-de"),
-            )?;
-            text.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            text.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-
-            Ok(Gfx { ctx, d2d, swap, target, brush, text, dwrite, mgr: None, dev })
+            self.d2d.SetTarget(&target);
+            self.target = Some(target);
         }
+        Ok(())
+    }
+
+    fn resize(&mut self, w: u32, h: u32) -> Result<()> {
+        unsafe {
+            self.d2d.SetTarget(None);
+            self.target = None;
+            self.swap.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+        }
+        self.make_target()
+    }
+}
+
+fn text_format(dwrite: &IDWriteFactory, dpi: f32) -> Result<IDWriteTextFormat> {
+    unsafe {
+        let text = dwrite.CreateTextFormat(
+            w!("Segoe UI"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            15.0 * dpi,
+            w!("de-de"),
+        )?;
+        text.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        text.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        Ok(text)
     }
 }
 
@@ -229,21 +305,48 @@ impl App {
     // ---------- Navigation ----------
 
     fn navigate(&mut self, step: i32) {
+        let max = self.list.len() as i64 - 1;
+        self.go((self.cur as i64 + step as i64).clamp(0, max.max(0)) as usize);
+        self.strip.poke();
+    }
+
+    fn go(&mut self, new: usize) {
+        if new == self.cur || new >= self.list.len() {
+            return;
+        }
         {
             let mut st = self.cache.st.lock().unwrap();
-            let max = st.list.len() as i64 - 1;
-            let new = (st.cur as i64 + step as i64).clamp(0, max.max(0)) as usize;
-            if new == st.cur {
-                return;
-            }
-            st.dir = step.signum();
+            st.dir = if new > self.cur { 1 } else { -1 };
             st.cur = new;
             st.want_full = None;
-            self.path = st.list[new].path.clone();
-            self.kind = st.list[new].kind;
         }
+        self.cur = new;
+        self.path = self.list[new].path.clone();
+        self.kind = self.list[new].kind;
         self.cache.wake();
         self.enter();
+    }
+
+    fn set_list(&mut self, list: Vec<Item>) {
+        // Seit dem Anfordern kann schon gescrollt worden sein: an der aktuellen Datei ausrichten.
+        let Some(i) = list.iter().position(|i| i.path == self.path) else { return };
+        {
+            let mut st = self.cache.st.lock().unwrap();
+            st.list = list.clone();
+            st.cur = i;
+        }
+        log(|| format!("Liste: {} Dateien, Position {}", list.len(), i + 1));
+        self.list = Arc::new(list);
+        self.cur = i;
+        self.strip.jump(i);
+        self.thumb_range = 0..0;
+        self.cache.wake();
+        self.dirty = true;
+    }
+
+    fn reload_list(&mut self) {
+        self.list_gen += 1;
+        load_list(self.hwnd.0 as usize, self.list_gen, self.path.clone(), self.sort, self.desc, self.origin);
     }
 
     /// Wechselt zum Eintrag in self.path.
@@ -396,9 +499,19 @@ impl App {
         Some(if swapped(o) { (h, w, o, video) } else { (w, h, o, video) })
     }
 
+    /// Hoehe fuer das Bild. Nur eine dauerhaft sichtbare Galerie bekommt eigenen Platz.
+    fn view_h(&self) -> f32 {
+        let strip = if self.strip.mode == Mode::Always { self.strip_h() } else { 0.0 };
+        (self.size.1 - strip).max(50.0)
+    }
+
+    fn strip_h(&self) -> f32 {
+        (BIG + 40.0) * self.dpi
+    }
+
     /// Fotos werden nie ueber 100 % vergroessert, Videos fuellen den Bildschirm.
     fn fit(&self, w: f32, h: f32, video: bool) -> f32 {
-        let s = (self.size.0 / w).min(self.size.1 / h);
+        let s = (self.size.0 / w).min(self.view_h() / h);
         if video { s } else { s.min(1.0) }
     }
 
@@ -407,7 +520,7 @@ impl App {
         let fit = self.fit(w, h, video);
         let new = (self.zoom * factor).clamp(1.0, (8.0 / fit).max(1.0));
         let k = new / self.zoom;
-        let (cx, cy) = (x - self.size.0 / 2.0, y - self.size.1 / 2.0);
+        let (cx, cy) = (x - self.size.0 / 2.0, y - self.view_h() / 2.0);
         self.pan = (cx - (cx - self.pan.0) * k, cy - (cy - self.pan.1) * k);
         self.zoom = new;
         self.clamp_pan();
@@ -422,7 +535,7 @@ impl App {
         let Some((w, h, _, video)) = self.content() else { return };
         let s = self.fit(w, h, video) * self.zoom;
         let mx = ((w * s - self.size.0) / 2.0).max(0.0);
-        let my = ((h * s - self.size.1) / 2.0).max(0.0);
+        let my = ((h * s - self.view_h()) / 2.0).max(0.0);
         self.pan = (self.pan.0.clamp(-mx, mx), self.pan.1.clamp(-my, my));
     }
 
@@ -492,7 +605,12 @@ impl App {
         unsafe {
             d.BeginDraw();
             d.SetTransform(&Matrix3x2::identity());
-            d.Clear(Some(&rgba(0.0, 0.0, 0.0, 1.0)));
+            let [cr, cg, cb, ca] = if self.gfx.alpha && !(self.full && self.kind == Kind::Video) {
+                self.backdrop.tint()
+            } else {
+                Backdrop::Black.tint()
+            };
+            d.Clear(Some(&rgba(cr, cg, cb, ca)));
             let bmp = match (&self.vsurf, &self.shown) {
                 (Some(v), _) => Some((v.bmp.clone(), v.w as f32, v.h as f32)),
                 (None, Some(s)) => Some((s.bmp.clone(), s.pic.w as f32, s.pic.h as f32)),
@@ -503,7 +621,7 @@ impl App {
                 let (dw, dh) = ((w * s).round(), (h * s).round());
                 // Auf ganze Pixel legen, damit 1:1 dekodierte Bilder scharf bleiben.
                 let x = ((self.size.0 - dw) / 2.0 + self.pan.0).round() + dw / 2.0;
-                let y = ((self.size.1 - dh) / 2.0 + self.pan.1).round() + dh / 2.0;
+                let y = ((self.view_h() - dh) / 2.0 + self.pan.1).round() + dh / 2.0;
                 let (sx, sy) = if swapped(orient) { (dh / bw, dw / bh) } else { (dw / bw, dh / bh) };
                 let (m11, m12, m21, m22) = match orient {
                     2 => (-1.0, 0.0, 0.0, 1.0),
@@ -544,7 +662,11 @@ impl App {
                 };
                 self.label(&d, &format!("{name}\n{hint}"), self.size.1 / 2.0)?;
             } else if let Some((t, _)) = &self.toast {
-                self.label(&d, t, self.size.1 - 70.0 * self.dpi)?;
+                let above = if self.strip.alpha > 0.0 { self.strip_h() } else { 30.0 * self.dpi };
+                self.label(&d, t, self.size.1 - above - 24.0 * self.dpi)?;
+            }
+            if self.strip.alpha > 0.0 {
+                self.draw_strip(&d);
             }
             if self.bar {
                 self.draw_bar(&d);
@@ -589,13 +711,126 @@ impl App {
             return;
         }
         let f = (v.engine.GetCurrentTime() / dur).clamp(0.0, 1.0) as f32;
-        let h = 5.0 * self.dpi;
-        let (w, y) = self.size;
+        let (l, r, y) = self.bar_rect();
+        let h = 2.5 * self.dpi;
         let b = &self.gfx.brush;
-        b.SetColor(&rgba(0.5, 0.5, 0.5, 0.5));
-        d.FillRectangle(&D2D_RECT_F { left: 0.0, top: y - h, right: w, bottom: y }, b);
-        b.SetColor(&rgba(1.0, 1.0, 1.0, 0.95));
-        d.FillRectangle(&D2D_RECT_F { left: 0.0, top: y - h, right: w * f, bottom: y }, b);
+        let line = |x: f32, c: D2D1_COLOR_F| {
+            b.SetColor(&c);
+            let rect = D2D_RECT_F { left: l, top: y - h, right: x, bottom: y + h };
+            d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: h, radiusY: h }, b);
+        };
+        line(r, rgba(0.6, 0.6, 0.6, 0.55));
+        line(l + (r - l) * f, rgba(1.0, 1.0, 1.0, 0.95));
+    }
+
+    /// Linkes und rechtes Ende sowie Mitte der Zeitleiste.
+    fn bar_rect(&self) -> (f32, f32, f32) {
+        (24.0 * self.dpi, self.size.0 - 24.0 * self.dpi, self.size.1 - 16.0 * self.dpi)
+    }
+
+    /// Mittellinie der Galerie.
+    fn strip_y(&self) -> f32 {
+        self.size.1 - (28.0 + BIG / 2.0) * self.dpi
+    }
+
+    fn update_strip(&mut self) -> bool {
+        let moving = self.strip.step(self.cur);
+        if self.strip.alpha > 0.0 {
+            let r = self.strip.range(self.size.0 / 2.0 / self.dpi, self.list.len());
+            if r != self.thumb_range {
+                // Sichtbares zuerst, von der Mitte nach aussen, dazu etwas Vorrat.
+                let (a, b) = (r.start.saturating_sub(12), (r.end + 12).min(self.list.len()));
+                let mut idx: Vec<usize> = (a..b).collect();
+                idx.sort_by_key(|&i| i.abs_diff(self.cur));
+                self.thumbs.want(idx.iter().map(|&i| self.list[i].clone()).collect());
+                if self.thumb_bmps.len() > 400 {
+                    let keep: std::collections::HashSet<_> = idx.iter().map(|&i| &self.list[i].path).collect();
+                    self.thumb_bmps.retain(|p, _| keep.contains(p));
+                }
+                self.thumb_range = r;
+            }
+        }
+        if moving {
+            self.dirty = true;
+        }
+        moving
+    }
+
+    unsafe fn draw_strip(&mut self, d: &ID2D1DeviceContext) {
+        let a = self.strip.alpha;
+        let b = self.gfx.brush.clone();
+        let (cx, cy) = (self.size.0 / 2.0, self.strip_y() + (1.0 - a) * 24.0 * self.dpi);
+        let list = self.list.clone();
+        for i in self.thumb_range.clone() {
+            let Some(it) = list.get(i) else { break };
+            let (x, w) = self.strip.cell(i);
+            let (x, h) = (cx + x * self.dpi, w * self.dpi / 2.0);
+            // Zum Rand hin weich auslaufen.
+            let edge = ((self.size.0 / 2.0 - (x - cx).abs()) / (70.0 * self.dpi)).clamp(0.0, 1.0);
+            let rect = D2D_RECT_F { left: x - h, top: cy - h, right: x + h, bottom: cy + h };
+            let thumb = self.thumbs.get(&it.path);
+            let fresh = thumb.as_ref().map_or(0.0, |t| (t.1.elapsed().as_secs_f32() / 0.15).min(1.0));
+            let grow = (w - strip::CELL) / (BIG - strip::CELL);
+            let o = a * edge * (0.72 + 0.28 * grow);
+            if fresh < 1.0 {
+                b.SetColor(&rgba(0.35, 0.35, 0.35, 0.45 * o * (1.0 - fresh)));
+                let r = h * 0.24;
+                d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: r, radiusY: r }, &b);
+            }
+            if let Some((tex, _)) = thumb {
+                if !self.thumb_bmps.contains_key(&it.path) {
+                    if let Ok(bmp) = bitmap_from(d, &tex, false) {
+                        self.thumb_bmps.insert(it.path.clone(), bmp);
+                    }
+                }
+                if let Some(bmp) = self.thumb_bmps.get(&it.path) {
+                    d.DrawBitmap(bmp, Some(&rect), o * fresh, D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR, None, None);
+                }
+                if fresh < 1.0 {
+                    self.dirty = true;
+                }
+            }
+            if grow > 0.0 {
+                b.SetColor(&rgba(1.0, 1.0, 1.0, a * grow));
+                let g = 2.0 * self.dpi;
+                let rect = D2D_RECT_F { left: rect.left - g, top: rect.top - g, right: rect.right + g, bottom: rect.bottom + g };
+                let r = h * 0.24 + g;
+                d.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: r, radiusY: r }, &b, 2.0 * self.dpi, None);
+            }
+        }
+    }
+
+    fn strip_hit(&self, x: i32, y: i32) -> Option<usize> {
+        if self.strip.alpha < 0.3 || (y as f32 - self.strip_y()).abs() > BIG / 2.0 * self.dpi {
+            return None;
+        }
+        self.thumb_range.clone().find(|&i| {
+            let (cx, w) = self.strip.cell(i);
+            (x as f32 - self.size.0 / 2.0 - cx * self.dpi).abs() <= (w / 2.0 + 3.0) * self.dpi
+        })
+    }
+
+    fn resized(&mut self, w: u32, h: u32) {
+        if w == 0 || h == 0 || (w as f32, h as f32) == self.size {
+            return;
+        }
+        if let Err(e) = self.gfx.resize(w, h) {
+            log(|| format!("Groesse aendern: {e}"));
+            return;
+        }
+        log(|| format!("Fenster {w}x{h}"));
+        self.size = (w as f32, h as f32);
+        self.clamp_pan();
+        self.frame();
+    }
+
+    /// Ein Durchlauf ausserhalb der Hauptschleife (waehrend Verschieben, Menue, Groessenaenderung).
+    fn frame(&mut self) {
+        self.pump();
+        self.dirty = true;
+        if self.first_present {
+            let _ = self.render();
+        }
     }
 
     // ---------- Bedienung ----------
@@ -636,15 +871,17 @@ impl App {
     fn seek_to(&mut self, x: i32) {
         if let Some(v) = &self.video {
             let d = v.duration();
+            let (l, r, _) = self.bar_rect();
             unsafe {
-                let _ = v.engine.SetCurrentTime(d * (x as f64 / self.size.0 as f64).clamp(0.0, 1.0));
+                let _ = v.engine.SetCurrentTime(d * ((x as f32 - l) / (r - l)).clamp(0.0, 1.0) as f64);
             }
             self.dirty = true;
         }
     }
 
     fn update_bar(&mut self) {
-        let near = self.mouse.1 as f32 > self.size.1 - 60.0 * self.dpi && !self.cursor_hidden;
+        let near = self.mouse.1 as f32 > self.size.1 - self.strip_h() && !self.cursor_hidden;
+        self.strip.hover = near;
         let on = self.kind == Kind::Video && (near || self.drag == Drag::Seek);
         if on != self.bar {
             self.bar = on;
@@ -674,7 +911,9 @@ impl App {
 
     fn key(&mut self, vk: u16) {
         match VIRTUAL_KEY(vk) {
+            VK_ESCAPE if self.full => post(self.hwnd, WM_FULLSCREEN),
             VK_ESCAPE => close(self.hwnd),
+            VK_F11 | VK_RETURN => post(self.hwnd, WM_FULLSCREEN),
             VK_RIGHT | VK_NEXT => self.navigate(1),
             VK_LEFT | VK_PRIOR => self.navigate(-1),
             VK_HOME => self.navigate(-1_000_000_000),
@@ -682,12 +921,20 @@ impl App {
             VK_UP => self.change_volume(5),
             VK_DOWN => self.change_volume(-5),
             VK_SPACE => self.toggle_pause(),
-            VK_M => {
+            VK_M => self.command(CMD_MUTE),
+            VK_R => self.command(CMD_REPEAT),
+            _ => {}
+        }
+    }
+
+    fn command(&mut self, cmd: usize) {
+        match cmd {
+            CMD_MUTE => {
                 self.muted = !self.muted;
                 self.apply_audio();
                 self.toast(if self.muted { "Ton aus".into() } else { "Ton an".into() });
             }
-            VK_R => {
+            CMD_REPEAT => {
                 self.repeat = !self.repeat;
                 if let Some(v) = &self.video {
                     unsafe {
@@ -696,7 +943,49 @@ impl App {
                 }
                 self.toast(if self.repeat { "Wiederholung an".into() } else { "Wiederholung aus".into() });
             }
-            _ => {}
+            CMD_DESC | CMD_ASC => {
+                self.desc = cmd == CMD_DESC;
+                self.reload_list();
+            }
+            CMD_REVEAL => shell::reveal(&self.path),
+            CMD_FULL => post(self.hwnd, WM_FULLSCREEN),
+            CMD_CLOSE => close(self.hwnd),
+            c if (CMD_SORT..CMD_SORT + SORTS.len()).contains(&c) => {
+                self.sort = SORTS[c - CMD_SORT].0;
+                self.reload_list();
+            }
+            c if (CMD_BACK..CMD_BACK + BACKDROPS.len()).contains(&c) => {
+                self.backdrop = BACKDROPS[c - CMD_BACK].0;
+                backdrop::apply(self.hwnd, self.backdrop);
+            }
+            c if (CMD_STRIP..CMD_STRIP + MODES.len()).contains(&c) => {
+                self.strip.mode = MODES[c - CMD_STRIP].0;
+                self.clamp_pan();
+            }
+            _ => return,
+        }
+        self.strip.poke();
+        self.dirty = true;
+        self.save();
+    }
+
+    fn save(&self) {
+        use shell::set_setting as set;
+        set(w!("Volume"), self.volume);
+        set(w!("Muted"), self.muted as u32);
+        set(w!("Repeat"), self.repeat as u32);
+        set(w!("Sort"), index(&SORTS, self.sort));
+        set(w!("Descending"), self.desc as u32);
+        set(w!("Backdrop"), index(&BACKDROPS, self.backdrop));
+        set(w!("Gallery"), index(&MODES, self.strip.mode));
+        let mut r = self.restore;
+        unsafe {
+            if !self.full && !IsZoomed(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() {
+                let _ = GetWindowRect(self.hwnd, &mut r);
+            }
+        }
+        for (k, v) in [(w!("X"), r.left), (w!("Y"), r.top), (w!("W"), r.right - r.left), (w!("H"), r.bottom - r.top)] {
+            set(k, v as u32);
         }
     }
 
@@ -710,7 +999,27 @@ impl App {
             self.cursor_hidden = false;
             unsafe { SetCursor(LoadCursorW(None, IDC_ARROW).ok()) };
         }
+        if !self.tracking {
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            self.tracking = unsafe { TrackMouseEvent(&mut t) }.is_ok();
+        }
         match self.drag {
+            // Nicht gezoomt: am Bild laesst sich das ganze Fenster verschieben.
+            Drag::Press(px, py) if self.zoom <= 1.0 && !self.full && ((x - px).abs() > 4 || (y - py).abs() > 4) => {
+                self.drag = Drag::None;
+                unsafe {
+                    let _ = ReleaseCapture();
+                    let mut p = POINT { x: px, y: py };
+                    let _ = ClientToScreen(self.hwnd, &mut p);
+                    let l = LPARAM(((p.y as isize & 0xffff) << 16) | (p.x as isize & 0xffff));
+                    let _ = PostMessageW(Some(self.hwnd), WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), l);
+                }
+            }
             Drag::Press(px, py) if self.zoom > 1.0 && ((x - px).abs() > 3 || (y - py).abs() > 3) => {
                 self.drag = Drag::Pan(px, py);
                 self.mouse_move_pan(x, y);
@@ -733,9 +1042,17 @@ impl App {
 
     fn left_down(&mut self, x: i32, y: i32, double: bool) {
         unsafe { SetCapture(self.hwnd) };
-        if self.kind == Kind::Video && y as f32 > self.size.1 - 24.0 * self.dpi {
+        if self.kind == Kind::Video && self.bar && (y as f32 - self.bar_rect().2).abs() < 11.0 * self.dpi {
             self.drag = Drag::Seek;
             self.seek_to(x);
+        } else if let Some(i) = self.strip_hit(x, y) {
+            self.go(i);
+            self.strip.poke();
+            self.drag = Drag::Strip;
+        } else if double && self.kind == Kind::Video {
+            // Der erste Klick hat pausiert, das hier rueckgaengig machen.
+            self.toggle_pause();
+            post(self.hwnd, WM_FULLSCREEN);
         } else if double && self.kind == Kind::Image {
             // Doppelklick: Originalgroesse und zurueck.
             if self.zoom > 1.0 {
@@ -776,6 +1093,11 @@ impl App {
         }
         self.update_video();
         self.update_anim();
+        if self.update_strip() {
+            need(Duration::ZERO);
+        } else if let Some(d) = self.strip.wait() {
+            need(d);
+        }
         if let Some(v) = &self.video {
             let paused = unsafe { v.engine.IsPaused().as_bool() } && self.vsurf.is_some();
             need(Duration::from_millis(if paused { 15 } else { 3 }));
@@ -802,7 +1124,12 @@ impl App {
             let left = CURSOR_HIDE.saturating_sub(self.mouse_at.elapsed());
             if left.is_zero() {
                 self.cursor_hidden = true;
-                unsafe { SetCursor(None) };
+                unsafe {
+                    let mut p = POINT::default();
+                    if GetCursorPos(&mut p).is_ok() && WindowFromPoint(p) == self.hwnd {
+                        SetCursor(None);
+                    }
+                }
                 self.update_bar();
             } else {
                 need(left);
@@ -812,9 +1139,145 @@ impl App {
     }
 }
 
-fn close(hwnd: HWND) {
+const CMD_MUTE: usize = 1;
+const CMD_REPEAT: usize = 2;
+const CMD_DESC: usize = 3;
+const CMD_ASC: usize = 4;
+const CMD_REVEAL: usize = 5;
+const CMD_FULL: usize = 6;
+const CMD_CLOSE: usize = 7;
+const CMD_SORT: usize = 100;
+const CMD_BACK: usize = 200;
+const CMD_STRIP: usize = 300;
+
+fn index<T: PartialEq + Copy>(all: &[(T, &str)], v: T) -> u32 {
+    all.iter().position(|x| x.0 == v).unwrap_or(0) as u32
+}
+
+fn setting<T: Copy>(all: &[(T, &str)], name: PCWSTR) -> T {
+    all.get(shell::get_setting(name, 0) as usize).unwrap_or(&all[0]).0
+}
+
+fn post(hwnd: HWND, msg: u32) {
     unsafe {
-        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn close(hwnd: HWND) {
+    post(hwnd, WM_CLOSE);
+}
+
+/// Windows-Menues folgen dem dunklen Modus erst nach diesem (undokumentierten, weit verbreiteten) Aufruf.
+unsafe fn dark_menus() {
+    use windows::Win32::System::LibraryLoader::*;
+    if let Ok(ux) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) {
+        if let Some(f) = GetProcAddress(ux, PCSTR(135 as *const u8)) {
+            let f: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+            f(1);
+        }
+    }
+}
+
+/// Zeigt das Kontextmenue. Laeuft ohne Referenz auf App, weil dabei weiter Nachrichten eintreffen.
+unsafe fn show_menu(hwnd: HWND, p: *mut App) -> Result<()> {
+    static DARK: std::sync::Once = std::sync::Once::new();
+    DARK.call_once(|| dark_menus());
+    let add = |m: HMENU, id: usize, text: &str, on: bool| {
+        let f = if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+        AppendMenuW(m, f, id, &HSTRING::from(text))
+    };
+    let sub = |m: HMENU, s: HMENU, text: &str| AppendMenuW(m, MF_POPUP, s.0 as usize, &HSTRING::from(text));
+    let line = |m: HMENU| AppendMenuW(m, MF_SEPARATOR, 0, None);
+
+    let (menu, sort, back, gal) = (CreatePopupMenu()?, CreatePopupMenu()?, CreatePopupMenu()?, CreatePopupMenu()?);
+    {
+        let a = &*p;
+        for (i, (k, t)) in SORTS.iter().enumerate() {
+            add(sort, CMD_SORT + i, t, *k == a.sort)?;
+        }
+        line(sort)?;
+        let (down, up) = match a.sort {
+            SortKey::Taken | SortKey::Modified => ("Neueste zuerst", "Älteste zuerst"),
+            SortKey::Size => ("Größte zuerst", "Kleinste zuerst"),
+            _ => ("Absteigend", "Aufsteigend"),
+        };
+        if a.sort != SortKey::Explorer {
+            add(sort, CMD_DESC, down, a.desc)?;
+            add(sort, CMD_ASC, up, !a.desc)?;
+        }
+        for (i, (k, t)) in BACKDROPS.iter().enumerate() {
+            add(back, CMD_BACK + i, t, *k == a.backdrop)?;
+        }
+        for (i, (k, t)) in MODES.iter().enumerate() {
+            add(gal, CMD_STRIP + i, t, *k == a.strip.mode)?;
+        }
+        sub(menu, sort, "Sortieren nach")?;
+        sub(menu, gal, "Galerie")?;
+        sub(menu, back, "Hintergrund")?;
+        line(menu)?;
+        add(menu, CMD_REPEAT, "Wiederholung\tR", a.repeat)?;
+        add(menu, CMD_MUTE, "Ton aus\tM", a.muted)?;
+        add(menu, CMD_FULL, "Vollbild\tF11", a.full)?;
+        line(menu)?;
+        add(menu, CMD_REVEAL, "Im Explorer anzeigen", false)?;
+        add(menu, CMD_CLOSE, "Schließen\tMittelklick", false)?;
+    }
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    SetTimer(Some(hwnd), TICK, 10, None);
+    let c = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None);
+    let _ = KillTimer(Some(hwnd), TICK);
+    let _ = DestroyMenu(menu);
+    (*p).command(c.0 as usize);
+    Ok(())
+}
+
+/// Wechselt zwischen Fenster und Vollbild. SetWindowPos ruft wndproc auf, daher ebenfalls ohne Referenz.
+unsafe fn toggle_fullscreen(hwnd: HWND, p: *mut App) {
+    let full = !(*p).full;
+    let r = if full {
+        let mut r = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut r);
+        (*p).restore = r;
+        monitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)).rcMonitor
+    } else {
+        (*p).restore
+    };
+    (*p).full = full;
+    (*p).dirty = true;
+    backdrop::round_corners(hwnd, !full);
+    log(|| format!("Vollbild {full}"));
+    let after = if full { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    let _ = SetWindowPos(hwnd, Some(after), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
+}
+
+unsafe fn monitor(m: HMONITOR) -> MONITORINFO {
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = GetMonitorInfoW(m, &mut mi);
+    mi
+}
+
+/// Rahmenloses Fenster, das sich trotzdem an allen Kanten ziehen laesst.
+unsafe fn hit_test(hwnd: HWND, l: LPARAM, full: bool, dpi: f32) -> u32 {
+    if full || IsZoomed(hwnd).as_bool() {
+        return HTCLIENT;
+    }
+    let (x, y) = xy(l);
+    let mut r = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut r);
+    let e = (6.0 * dpi) as i32;
+    let (le, ri, to, bo) = (x < r.left + e, x >= r.right - e, y < r.top + e, y >= r.bottom - e);
+    match (le, ri, to, bo) {
+        (true, _, true, _) => HTTOPLEFT,
+        (_, true, true, _) => HTTOPRIGHT,
+        (true, _, _, true) => HTBOTTOMLEFT,
+        (_, true, _, true) => HTBOTTOMRIGHT,
+        (true, ..) => HTLEFT,
+        (_, true, ..) => HTRIGHT,
+        (_, _, true, _) => HTTOP,
+        (_, _, _, true) => HTBOTTOM,
+        _ => HTCLIENT,
     }
 }
 
@@ -824,8 +1287,56 @@ fn xy(l: LPARAM) -> (i32, i32) {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
-    if p.is_null() {
-        return DefWindowProcW(hwnd, msg, w, l);
+    match msg {
+        // Die ganze Fensterflaeche gehoert uns, es gibt keinen Rahmen.
+        WM_NCCALCSIZE if w.0 != 0 => {
+            if IsZoomed(hwnd).as_bool() {
+                let rc = &mut *(l.0 as *mut RECT);
+                *rc = monitor(MonitorFromRect(rc, MONITOR_DEFAULTTONEAREST)).rcWork;
+            }
+            return LRESULT(0);
+        }
+        // Acryl auch dann behalten, wenn ein anderes Fenster aktiv ist.
+        WM_NCACTIVATE => return DefWindowProcW(hwnd, msg, WPARAM(1), LPARAM(-1)),
+        _ if p.is_null() => return DefWindowProcW(hwnd, msg, w, l),
+        WM_FULLSCREEN => {
+            toggle_fullscreen(hwnd, p);
+            return LRESULT(0);
+        }
+        WM_MENU => {
+            if let Err(e) = show_menu(hwnd, p) {
+                log(|| format!("Menue: {e}"));
+            }
+            return LRESULT(0);
+        }
+        // Taste schon wieder los: sonst klebt das Fenster bis zum naechsten Klick an der Maus.
+        WM_NCLBUTTONDOWN if w.0 as u32 == HTCAPTION && GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 => {
+            return LRESULT(0);
+        }
+        WM_ENTERSIZEMOVE => {
+            SetTimer(Some(hwnd), TICK, 10, None);
+            return LRESULT(0);
+        }
+        WM_EXITSIZEMOVE => {
+            let _ = KillTimer(Some(hwnd), TICK);
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            let a = &mut *p;
+            a.dpi = (w.0 & 0xffff) as f32 / 96.0;
+            if let Ok(t) = text_format(&a.gfx.dwrite, a.dpi) {
+                a.gfx.text = t;
+            }
+            a.thumb_range = 0..0;
+            if !a.full {
+                let r = *(l.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            return LRESULT(0);
+        }
+        _ => {}
     }
     let app = &mut *p;
     match msg {
@@ -848,9 +1359,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         WM_LBUTTONDOWN => app.left_down(xy(l).0, xy(l).1, false),
         WM_LBUTTONDBLCLK => app.left_down(xy(l).0, xy(l).1, true),
         WM_LBUTTONUP => app.left_up(),
+        WM_RBUTTONUP => post(hwnd, WM_MENU),
+        WM_NCHITTEST => return LRESULT(hit_test(hwnd, l, app.full, app.dpi) as isize),
+        WM_SIZE if w.0 as u32 != SIZE_MINIMIZED => {
+            app.resized(l.0 as u32 & 0xffff, (l.0 >> 16) as u32 & 0xffff);
+        }
+        WM_TIMER if w.0 == TICK => app.frame(),
+        WM_MOUSELEAVE => {
+            app.tracking = false;
+            app.mouse = (-1, -1);
+            app.update_bar();
+        }
+        WM_THUMB => app.dirty |= app.strip.alpha > 0.0,
         WM_MOUSEMOVE => app.mouse_move(xy(l).0, xy(l).1),
         WM_KEYDOWN => app.key(w.0 as u16),
-        WM_SETCURSOR => {
+        WM_SETCURSOR if l.0 as u32 & 0xffff == HTCLIENT => {
             SetCursor(if app.cursor_hidden { None } else { LoadCursorW(None, IDC_ARROW).ok() });
             return LRESULT(1);
         }
@@ -862,24 +1385,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         WM_READY => app.pull(),
         WM_MEDIA => app.media_event(w.0, l.0 as i32, (l.0 >> 32) as u32),
         WM_LIST => {
-            let list = Box::from_raw(l.0 as *mut Vec<shell::Item>);
-            let mut st = app.cache.st.lock().unwrap();
-            // Seit dem Anfordern kann schon gescrollt worden sein: an der aktuellen Datei ausrichten.
-            if let Some(i) = list.iter().position(|i| i.path == app.path) {
-                st.list = *list;
-                st.cur = i;
-                log(|| format!("Liste: {} Dateien, Position {}", st.list.len(), i + 1));
+            let list = Box::from_raw(l.0 as *mut Vec<Item>);
+            if w.0 == app.list_gen {
+                app.set_list(*list);
             }
-            drop(st);
-            app.cache.wake();
         }
         WM_CLOSE => {
             // Sofort verschwinden, danach aufraeumen.
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            app.save();
             app.video = None;
-            shell::set_setting(w!("Volume"), app.volume);
-            shell::set_setting(w!("Muted"), app.muted as u32);
-            shell::set_setting(w!("Repeat"), app.repeat as u32);
+            let _ = ShowWindow(hwnd, SW_HIDE);
             ExitProcess(0);
         }
         _ => return DefWindowProcW(hwnd, msg, w, l),
@@ -887,10 +1402,51 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
     LRESULT(0)
 }
 
-fn post_list(hwnd: usize, v: Vec<shell::Item>) {
+/// Liest und sortiert den Ordner im Hintergrund.
+fn load_list(hwnd: usize, gen: usize, file: PathBuf, key: SortKey, desc: bool, origin: usize) {
+    std::thread::spawn(move || {
+        let Some(dir) = file.parent() else { return };
+        let mut v = shell::folder_items(dir);
+        match key {
+            SortKey::Taken => {
+                // Aufnahmedaten stehen in den Dateien selbst. Dauert das laenger, zuerst nach Aenderungsdatum zeigen.
+                let mut quick = v.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    dates::fill(&mut v);
+                    let _ = tx.send(v);
+                });
+                let done = rx.recv_timeout(Duration::from_millis(150)).or_else(|_| {
+                    shell::sort(&mut quick, key, desc);
+                    post_list(hwnd, gen, quick);
+                    rx.recv()
+                });
+                if let Ok(mut v) = done {
+                    log(|| format!("{} Aufnahmedaten gelesen", v.len()));
+                    shell::sort(&mut v, key, desc);
+                    post_list(hwnd, gen, v);
+                }
+            }
+            SortKey::Explorer => {
+                shell::sort(&mut v, key, false);
+                post_list(hwnd, gen, v);
+                if let Some(v) = shell::explorer_items(origin, &file) {
+                    log(|| "Reihenfolge aus dem Explorer uebernommen".into());
+                    post_list(hwnd, gen, v);
+                }
+            }
+            _ => {
+                shell::sort(&mut v, key, desc);
+                post_list(hwnd, gen, v);
+            }
+        }
+    });
+}
+
+fn post_list(hwnd: usize, gen: usize, v: Vec<Item>) {
     let p = Box::into_raw(Box::new(v));
     unsafe {
-        if PostMessageW(Some(HWND(hwnd as _)), WM_LIST, WPARAM(0), LPARAM(p as isize)).is_err() {
+        if PostMessageW(Some(HWND(hwnd as _)), WM_LIST, WPARAM(gen), LPARAM(p as isize)).is_err() {
             drop(Box::from_raw(p));
         }
     }
@@ -911,7 +1467,18 @@ fn run() -> Result<()> {
         }
         let Some(path) = arg.map(PathBuf::from).or_else(shell::pick_file) else { return Ok(()) };
         let path = std::path::absolute(&path).unwrap_or(path);
-        let first = if path.is_dir() { shell::folder_items(&path).into_iter().next() } else { shell::item(path) };
+        let sort = setting(&SORTS, w!("Sort"));
+        let desc = shell::get_setting(w!("Descending"), 1) != 0;
+        let first = if path.is_dir() {
+            let mut v = shell::folder_items(&path);
+            if sort == SortKey::Taken {
+                dates::fill(&mut v);
+            }
+            shell::sort(&mut v, sort, desc && sort != SortKey::Explorer);
+            v.into_iter().next()
+        } else {
+            shell::item(path)
+        };
         let Some(first) = first else {
             MessageBoxW(None, w!("Keine unterst\u{fc}tzten Fotos oder Videos gefunden."), w!("Flick"), MB_ICONINFORMATION);
             return Ok(());
@@ -919,14 +1486,23 @@ fn run() -> Result<()> {
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
-        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(mon, &mut mi);
-        let r = mi.rcMonitor;
+        // Zuletzt benutzte Lage, sonst mittig auf dem Monitor mit der Maus.
+        let get = |k| shell::get_setting(k, 0) as i32;
+        let (x, y, w, h) = (get(w!("X")), get(w!("Y")), get(w!("W")), get(w!("H")));
+        let mut r = RECT { left: x, top: y, right: x.saturating_add(w), bottom: y.saturating_add(h) };
+        let mut mon = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+        if w < 200 || h < 150 || mon.is_invalid() {
+            mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+            let a = monitor(mon).rcWork;
+            let (aw, ah) = (a.right - a.left, a.bottom - a.top);
+            r = RECT { left: a.left + aw / 10, top: a.top + ah / 12, right: a.right - aw / 10, bottom: a.bottom - ah / 12 };
+        }
+        let m = monitor(mon).rcMonitor;
+        let screen = ((m.right - m.left) as u32, (m.bottom - m.top) as u32);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
 
         // Ab hier wird dekodiert, parallel zur Fenster- und GPU-Initialisierung.
-        let cache = Cache::start(first.clone(), (w as u32, h as u32));
+        let cache = Cache::start(first.clone(), screen);
 
         let inst: HINSTANCE = GetModuleHandleW(None)?.into();
         let wc = WNDCLASSEXW {
@@ -941,25 +1517,22 @@ fn run() -> Result<()> {
         RegisterClassExW(&wc);
         let title = HSTRING::from("Flick");
         let hwnd = CreateWindowExW(
-            WS_EX_APPWINDOW, w!("FlickViewer"), &title, WS_POPUP, r.left, r.top, w, h, None, None, Some(inst), None,
+            WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP, w!("FlickViewer"), &title,
+            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX, r.left, r.top, w, h, None, None, Some(inst), None,
         )?;
         let _ = cache.hwnd.set(hwnd.0 as usize);
         let hw = hwnd.0 as usize;
-        let file = first.path.clone();
-        std::thread::spawn(move || {
-            if let Some(d) = file.parent() {
-                post_list(hw, shell::folder_items(d));
-            }
-            if let Some(v) = shell::explorer_items(origin, &file) {
-                log(|| "Reihenfolge aus dem Explorer uebernommen".into());
-                post_list(hw, v);
-            }
-        });
+        load_list(hw, 0, first.path.clone(), sort, desc, origin);
+        backdrop::init(hwnd);
+        backdrop::round_corners(hwnd, true);
 
         let (mut dx, mut dy) = (96, 96);
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         let dpi = dx as f32 / 96.0;
         let gfx = Gfx::new(cache, hwnd, w as u32, h as u32, dpi)?;
+        let list = Arc::new(vec![first.clone()]);
+        let back = setting(&BACKDROPS, w!("Backdrop"));
+        backdrop::apply(hwnd, back);
         let now = Instant::now();
         let app = Box::leak(Box::new(App {
             hwnd,
@@ -967,8 +1540,8 @@ fn run() -> Result<()> {
             gfx,
             size: (w as f32, h as f32),
             dpi,
-            path: first.path,
             kind: first.kind,
+            path: first.path,
             shown: None,
             failed: false,
             video: None,
@@ -993,6 +1566,20 @@ fn run() -> Result<()> {
             dirty: true,
             first_present: false,
             nav_logged: true,
+            strip: Strip::new(setting(&MODES, w!("Gallery"))),
+            thumbs: Thumbs::start(cache, hw, (BIG * dpi).round() as u32),
+            thumb_bmps: HashMap::new(),
+            thumb_range: 0..0,
+            list,
+            cur: 0,
+            list_gen: 0,
+            origin,
+            sort,
+            desc,
+            backdrop: back,
+            full: false,
+            restore: r,
+            tracking: false,
         }));
         let app: *mut App = app;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
@@ -1012,6 +1599,10 @@ fn run() -> Result<()> {
                 DispatchMessageW(&msg);
             }
             // Auf das erste Bild kurz warten, damit kein leeres schwarzes Fenster aufblitzt.
+            if IsIconic(hwnd).as_bool() {
+                MsgWaitForMultipleObjectsEx(None, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                continue;
+            }
             let a = &mut *app;
             let mut wait = a.pump();
             let have = a.shown.is_some() || a.vsurf.is_some() || a.failed;
@@ -1021,12 +1612,16 @@ fn run() -> Result<()> {
             } else {
                 if a.dirty {
                     a.render()?;
+                    // Einblendende Vorschaubilder verlangen sofort das naechste Bild.
+                    if a.dirty {
+                        wait = Some(Duration::ZERO);
+                    }
                 }
                 if !visible {
                     visible = true;
                     let _ = ShowWindow(hwnd, SW_SHOW);
                     let _ = SetForegroundWindow(hwnd);
-                    a.dirty = true;
+                    (*app).dirty = true;
                     continue;
                 }
             }

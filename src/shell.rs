@@ -19,7 +19,31 @@ pub enum Kind {
 pub struct Item {
     pub path: PathBuf,
     pub kind: Kind,
+    /// Aenderungszeit als FILETIME.
+    pub mtime: u64,
+    pub size: u64,
+    /// Aufnahmezeit, None = noch nicht gelesen, Some(0) = keine vorhanden.
+    pub taken: Option<u64>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortKey {
+    Taken,
+    Modified,
+    Name,
+    Size,
+    Type,
+    Explorer,
+}
+
+pub const SORTS: [(SortKey, &str); 6] = [
+    (SortKey::Taken, "Aufnahmedatum"),
+    (SortKey::Modified, "Änderungsdatum"),
+    (SortKey::Name, "Name"),
+    (SortKey::Size, "Größe"),
+    (SortKey::Type, "Typ"),
+    (SortKey::Explorer, "Wie im Explorer"),
+];
 
 const IMAGES: &[&str] = &[
     "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "dib", "webp", "tif", "tiff", "ico", "heic", "heif", "hif",
@@ -48,21 +72,48 @@ pub fn item(p: PathBuf) -> Option<Item> {
     } else {
         return None;
     };
-    Some(Item { path: p, kind })
+    Some(Item { path: p, kind, mtime: 0, size: 0, taken: None })
 }
 
-/// Alle Medien im Ordner, sortiert wie im Explorer nach Name (Bild2 vor Bild10).
+/// Alle Medien im Ordner, noch unsortiert. Zeit und Groesse liefert Windows beim Auflisten gratis mit.
 pub fn folder_items(dir: &Path) -> Vec<Item> {
-    let mut v: Vec<(Vec<u16>, Item)> = std::fs::read_dir(dir)
+    use std::os::windows::fs::MetadataExt;
+    std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| !e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter_map(|e| item(e.path()))
-        .map(|i| (wide(Path::new(i.path.file_name().unwrap_or_default())), i))
-        .collect();
-    v.sort_by(|a, b| unsafe { StrCmpLogicalW(PCWSTR(a.0.as_ptr()), PCWSTR(b.0.as_ptr())) }.cmp(&0));
-    v.into_iter().map(|x| x.1).collect()
+        .filter_map(|e| {
+            let mut i = item(e.path())?;
+            if let Ok(m) = e.metadata() {
+                i.mtime = m.last_write_time();
+                i.size = m.file_size();
+            }
+            Some(i)
+        })
+        .collect()
+}
+
+/// Bei gleichem Wert entscheidet immer der Name (Bild2 vor Bild10).
+pub fn sort(items: &mut Vec<Item>, key: SortKey, desc: bool) {
+    let mut v: Vec<(Vec<u16>, Item)> =
+        items.drain(..).map(|i| (wide(Path::new(i.path.file_name().unwrap_or_default())), i)).collect();
+    v.sort_by(|(an, a), (bn, b)| {
+        let o = match key {
+            SortKey::Taken => {
+                let t = |i: &Item| i.taken.filter(|&t| t > 0).unwrap_or(i.mtime);
+                t(a).cmp(&t(b))
+            }
+            SortKey::Modified => a.mtime.cmp(&b.mtime),
+            SortKey::Size => a.size.cmp(&b.size),
+            SortKey::Type => ext(&a.path).cmp(&ext(&b.path)),
+            SortKey::Name | SortKey::Explorer => std::cmp::Ordering::Equal,
+        };
+        let n = unsafe { StrCmpLogicalW(PCWSTR(an.as_ptr()), PCWSTR(bn.as_ptr())) }.cmp(&0);
+        let o = o.then(n);
+        if desc { o.reverse() } else { o }
+    });
+    items.extend(v.into_iter().map(|x| x.1));
 }
 
 /// Liest die sichtbare Reihenfolge aus dem Explorer-Fenster, aus dem geoeffnet wurde.
@@ -169,6 +220,19 @@ pub fn register() {
     }
 }
 
+/// Oeffnet den Ordner im Explorer und markiert die Datei.
+pub fn reveal(p: &Path) {
+    let p = wide(p);
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let pidl = ILCreateFromPathW(PCWSTR(p.as_ptr()));
+        if !pidl.is_null() {
+            let _ = SHOpenFolderAndSelectItems(pidl, None, 0);
+            ILFree(Some(pidl));
+        }
+    });
+}
+
 pub fn unregister() {
     unsafe {
         for e in IMAGES.iter().chain(RAWS).chain(VIDEOS) {
@@ -181,5 +245,33 @@ pub fn unregister() {
         }
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
         MessageBoxW(None, w!("Flick wurde abgemeldet. Die Datei flick.exe kann jetzt gel\u{f6}scht werden."), w!("Flick"), MB_ICONINFORMATION);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn order(key: SortKey, desc: bool) -> String {
+        let mk = |n: &str, mtime, size, taken| Item { mtime, size, taken, ..item(PathBuf::from(n)).unwrap() };
+        let mut v = vec![
+            mk("Bild10.jpg", 10, 5, Some(50)),
+            mk("Bild2.png", 30, 9, Some(0)),
+            mk("Bild1.mp4", 20, 5, Some(40)),
+        ];
+        sort(&mut v, key, desc);
+        let n: Vec<_> = v.iter().map(|i| i.path.file_stem().unwrap().to_string_lossy()[4..].to_string()).collect();
+        n.join(" ")
+    }
+
+    #[test]
+    fn sortierungen() {
+        assert_eq!(order(SortKey::Name, false), "1 2 10");
+        assert_eq!(order(SortKey::Name, true), "10 2 1");
+        assert_eq!(order(SortKey::Modified, true), "2 1 10");
+        // Ohne Aufnahmedatum (Bild2) zaehlt das Aenderungsdatum.
+        assert_eq!(order(SortKey::Taken, true), "10 1 2");
+        assert_eq!(order(SortKey::Size, false), "1 10 2");
+        assert_eq!(order(SortKey::Type, false), "10 1 2");
     }
 }
