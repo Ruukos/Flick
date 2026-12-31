@@ -1,5 +1,6 @@
 //! Fenster im Fenster: Einstellungen und Tastenbelegung.
 use super::*;
+use crate::edit::Edit;
 use crate::keys::{is_modifier, is_wheel, text, Bindings, Input, ACTIONS};
 
 const W: f32 = 660.0;
@@ -9,7 +10,12 @@ const FOOT: f32 = 52.0;
 const H: f32 = HEAD + ROW * ACTIONS.len() as f32 + FOOT;
 /// Zeilen der Einstellungen. Die Auswahl teilt sich die Breite rechts vom Namen.
 const LINE: f32 = 44.0;
-const LINES: usize = 9;
+const LINES: usize = 11;
+/// Zeilen mit Textfeld statt Auswahl: bevorzugter Ton und bevorzugte Untertitel.
+const FIELD: usize = 7;
+const PAD: f32 = 10.0;
+/// Platz fuer den Text im Feld.
+const FIELD_W: f32 = PICK_W - 4.0 - 2.0 * PAD;
 const PICK_X: f32 = SLOT_X[0];
 const PICK_W: f32 = W - 24.0 - PICK_X;
 const SLOT_X: [f32; 2] = [196.0, 380.0];
@@ -34,16 +40,41 @@ pub struct Panel {
     /// Zeile und Platz, fuer die gerade eine neue Eingabe erwartet wird.
     pub wait: Option<(usize, usize)>,
     note: String,
+    /// Textfeld (0 Ton, 1 Untertitel), in das gerade getippt wird.
+    edit: Option<(usize, Edit)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     Slot(usize, usize),
     Pick(usize, usize),
+    Field(usize),
     Reset,
     Done,
     Inside,
     Outside,
+}
+
+/// Moegliche Plaetze der Schreibmarke: Stelle im Text und Abstand von links.
+unsafe fn stops(l: &IDWriteTextLayout) -> Result<Vec<(usize, f32)>> {
+    let mut n = 0;
+    let _ = l.GetClusterMetrics(None, &mut n);
+    let mut m = vec![DWRITE_CLUSTER_METRICS::default(); n as usize];
+    if n > 0 {
+        l.GetClusterMetrics(Some(&mut m), &mut n)?;
+    }
+    let (mut i, mut x) = (0, 0.0);
+    let next = m.iter().map(|c| {
+        i += c.length as usize;
+        x += c.width;
+        (i, x)
+    });
+    Ok([(0, 0.0)].into_iter().chain(next).collect())
+}
+
+/// Abstand von links fuer eine Stelle im Text.
+fn at(stops: &[(usize, f32)], i: usize) -> f32 {
+    stops.iter().rev().find(|s| s.0 <= i).map_or(0.0, |s| s.1)
 }
 
 impl App {
@@ -97,6 +128,8 @@ impl App {
                     .map(|(c, t)| (t.into(), CMD_LANG + c as usize, c == lang::choice()))
                     .to_vec(),
             },
+            Line { label: tr("Ton bevorzugt"), picks: vec![] },
+            Line { label: tr("Untertitel bevorzugt"), picks: vec![] },
             Line { label: tr("Tastenbelegung"), picks: vec![(tr("Anpassen …").into(), CMD_KEYS, false)] },
             Line {
                 label: concat!("Flick ", env!("CARGO_PKG_VERSION")),
@@ -134,6 +167,9 @@ impl App {
             if row < 0.0 || row as usize >= LINES {
                 return Hit::Inside;
             }
+            if (FIELD..FIELD + 2).contains(&(row as usize)) {
+                return if (PICK_X..PICK_X + PICK_W).contains(&x) { Hit::Field(row as usize - FIELD) } else { Hit::Inside };
+            }
             let n = self.settings()[row as usize].picks.len();
             let hit = (0..n).find(|&i| {
                 let (l, w) = Self::pick_at(i, n);
@@ -168,6 +204,12 @@ impl App {
 
     pub fn panel_click(&mut self, x: i32, y: i32) {
         let hit = self.panel_hit(x, y);
+        let shift = if let Hit::Field(f) = hit { self.field_shift(f) } else { 0.0 };
+        let editing = self.panel_edit_done();
+        if let Hit::Field(f) = hit {
+            self.panel_edit_at(f, x, shift);
+            return;
+        }
         if let Hit::Pick(r, i) = hit {
             let (_, cmd, on) = self.settings()[r].picks[i];
             if !on {
@@ -176,7 +218,7 @@ impl App {
             return;
         }
         let Some(p) = &mut self.panel else { return };
-        let waiting = p.wait.take().is_some();
+        let waiting = p.wait.take().is_some() || editing;
         match hit {
             Hit::Slot(r, s) => {
                 p.wait = Some((r, s));
@@ -193,6 +235,155 @@ impl App {
             _ => {}
         }
         self.dirty = true;
+    }
+
+    fn rule(&mut self, f: usize) -> &mut String {
+        if f == 0 { &mut self.rules.audio } else { &mut self.rules.subs }
+    }
+
+    /// Setzt die Schreibmarke dorthin, wo geklickt wurde. `shift`: so weit war der Text nach links gerutscht.
+    fn panel_edit_at(&mut self, f: usize, x: i32, shift: f32) {
+        let mut e = Edit::new(self.rule(f));
+        let (ox, _, k) = self.panel_origin();
+        let x = x as f32 - ox - (PICK_X + PAD) * k + shift;
+        if let Ok(all) = unsafe { self.field_text(&e.text, k).and_then(|l| stops(&l)) } {
+            let near = all.iter().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs()));
+            e.move_to(near.map_or(0, |n| n.0), false);
+        }
+        if let Some(p) = &mut self.panel {
+            p.edit = Some((f, e));
+        }
+        self.dirty = true;
+    }
+
+    /// So weit ist der Text im Feld nach links gerutscht, damit die Schreibmarke sichtbar bleibt.
+    fn field_shift(&self, f: usize) -> f32 {
+        let k = self.panel_origin().2;
+        let Some((_, e)) = self.panel.as_ref().and_then(|p| p.edit.as_ref()).filter(|e| e.0 == f) else { return 0.0 };
+        let all = unsafe { self.field_text(&e.text, k).and_then(|l| stops(&l)) }.unwrap_or_default();
+        (at(&all, e.caret) - FIELD_W * k).max(0.0)
+    }
+
+    /// Beendet das Tippen und wendet die Regel auf das laufende Video an. Gespeichert ist sie da schon.
+    fn panel_edit_done(&mut self) -> bool {
+        let Some((f, _)) = self.panel.as_mut().and_then(|p| p.edit.take()) else { return false };
+        self.dirty = true;
+        let rule = self.rule(f).clone();
+        if let Some(t) = &self.tracks {
+            t.prefer(f == 0, &rule);
+        }
+        true
+    }
+
+    /// Uebernimmt den Text nach jeder Aenderung, damit er auch bei Alt+F4 erhalten bleibt.
+    fn panel_edited(&mut self) {
+        let Some((f, t)) = self.panel.as_ref().and_then(|p| p.edit.as_ref()).map(|(f, e)| (*f, e.string())) else { return };
+        self.dirty = true;
+        if *self.rule(f) == t {
+            return;
+        }
+        shell::set_text(PREFER[f], &t);
+        // Wer eine Regel fuer Untertitel schreibt, will sie sehen, auch wenn sie zuletzt im Menue aus waren.
+        if f == 1 && !t.is_empty() && self.subs == tracks::Subs::Off {
+            self.subs = tracks::Subs::Auto;
+            self.save();
+        }
+        *self.rule(f) = t;
+    }
+
+    /// Taste fuers Textfeld. false, wenn gerade nicht getippt wird.
+    pub fn panel_edit(&mut self, vk: u16) -> bool {
+        let Some((f, e)) = self.panel.as_mut().and_then(|p| p.edit.as_mut()) else { return false };
+        let mods = keys::mods();
+        let shift = mods & keys::SHIFT != 0;
+        // AltGr meldet sich als Strg+Alt und schreibt Zeichen wie [ und ].
+        let ctrl = mods & keys::CTRL != 0 && mods & keys::ALT == 0;
+        match VIRTUAL_KEY(vk) {
+            VK_ESCAPE | VK_RETURN => {
+                self.panel_edit_done();
+            }
+            VK_TAB => {
+                let other = 1 - *f;
+                self.panel_edit_done();
+                let mut e = Edit::new(self.rule(other));
+                e.select_all();
+                if let Some(p) = &mut self.panel {
+                    p.edit = Some((other, e));
+                }
+            }
+            VK_LEFT => e.left(shift),
+            VK_RIGHT => e.right(shift),
+            VK_HOME => e.move_to(0, shift),
+            VK_END => e.move_to(usize::MAX, shift),
+            VK_BACK => e.delete(true),
+            VK_DELETE => e.delete(false),
+            VK_A if ctrl => e.select_all(),
+            VK_C | VK_X if ctrl && !e.selection().is_empty() => {
+                if clip::copy_text(&e.selected()).is_ok() && vk == VK_X.0 {
+                    e.insert(&[]);
+                }
+            }
+            VK_V if ctrl => e.insert(&clip::get_text()),
+            _ => {}
+        }
+        self.panel_edited();
+        true
+    }
+
+    /// Getipptes Zeichen.
+    pub fn panel_char(&mut self, c: u16) {
+        if let Some((_, e)) = self.panel.as_mut().and_then(|p| p.edit.as_mut()).filter(|_| c >= 32 && c != 127) {
+            e.insert(&[c]);
+            self.panel_edited();
+        }
+    }
+
+    pub fn over_field(&self) -> bool {
+        self.panel.is_some() && matches!(self.panel_hit(self.mouse.0, self.mouse.1), Hit::Field(_))
+    }
+
+    unsafe fn field_text(&self, t: &[u16], k: f32) -> Result<IDWriteTextLayout> {
+        let l = self.gfx.dwrite.CreateTextLayout(t, &self.gfx.text, 9999.0, (LINE - 14.0) * k)?;
+        l.SetFontSize(13.0 * k, DWRITE_TEXT_RANGE { startPosition: 0, length: t.len() as u32 })?;
+        l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        Ok(l)
+    }
+
+    /// Textfeld samt Auswahl und Schreibmarke. `r` ist der Rahmen.
+    unsafe fn draw_field(&self, d: &ID2D1DeviceContext, f: usize, r: [f32; 4], k: f32) -> Result<()> {
+        let b = &self.gfx.brush;
+        let edit = self.panel.as_ref().and_then(|p| p.edit.as_ref()).filter(|e| e.0 == f).map(|e| &e.1);
+        let rule = if f == 0 { &self.rules.audio } else { &self.rules.subs };
+        let text = edit.map_or_else(|| rule.encode_utf16().collect(), |e| e.text.clone());
+        if text.is_empty() && edit.is_none() {
+            let t = if f == 0 { tr("zum Beispiel: jpn; Japanisch") } else { tr("zum Beispiel: SDH eng; eng") };
+            b.SetColor(&rgba(1.0, 1.0, 1.0, 0.4));
+            return self.panel_text(d, t, [r[0] + PAD * k, r[1], r[2] - 2.0 * PAD * k, r[3]], 13.0 * k, false);
+        }
+        let l = self.field_text(&text, k)?;
+        let all = stops(&l)?;
+        let (left, width) = (r[0] + PAD * k, FIELD_W * k);
+        let caret = edit.map(|e| at(&all, e.caret));
+        // Langer Text rutscht so weit nach links, dass die Schreibmarke sichtbar bleibt.
+        let x = left - (caret.unwrap_or(0.0) - width).max(0.0);
+        let clip = D2D_RECT_F { left: left - k, top: r[1], right: left + width + 2.0 * k, bottom: r[1] + r[3] };
+        d.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+        if let (Some(e), Some(c)) = (edit, caret) {
+            let s = e.selection();
+            let (top, bottom) = (r[1] + 6.0 * k, r[1] + r[3] - 6.0 * k);
+            if !s.is_empty() {
+                let (from, to) = (at(&all, s.start), at(&all, s.end));
+                b.SetColor(&rgba(0.0, 0.40, 0.75, 1.0));
+                d.FillRectangle(&D2D_RECT_F { left: x + from, top, right: x + to, bottom }, b);
+            }
+            b.SetColor(&rgba(1.0, 1.0, 1.0, 1.0));
+            d.FillRectangle(&D2D_RECT_F { left: x + c, top, right: x + c + (1.5 * k).max(1.0), bottom }, b);
+        }
+        b.SetColor(&rgba(1.0, 1.0, 1.0, 1.0));
+        d.DrawTextLayout(Vector2 { x, y: r[1] }, &l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        d.PopAxisAlignedClip();
+        Ok(())
     }
 
     /// Rechtsklick leert einen Platz.
@@ -268,6 +459,21 @@ impl App {
             let y = HEAD + row as f32 * LINE;
             b.SetColor(&white);
             self.panel_text(d, line.label, rect(24.0, y, 170.0, LINE), 14.0 * k, false)?;
+            if (FIELD..FIELD + 2).contains(&row) {
+                let r = rect(PICK_X, y + 7.0, PICK_W - 4.0, LINE - 14.0);
+                let f = row - FIELD;
+                let on = p.edit.as_ref().is_some_and(|e| e.0 == f);
+                if on {
+                    fill([r[0] - 1.5 * k, r[1] - 1.5 * k, r[2] + 3.0 * k, r[3] + 3.0 * k], 6.0, rgba(0.0, 0.40, 0.75, 1.0));
+                    fill(r, 5.0, rgba(0.10, 0.10, 0.11, 1.0));
+                }
+                fill(r, 5.0, rgba(1.0, 1.0, 1.0, if hover == Hit::Field(f) && !on { 0.14 } else { 0.08 }));
+                // Ein Fehler beim Text darf Flick nicht neu starten lassen, wie es ein Grafikfehler taete.
+                if let Err(e) = self.draw_field(d, f, r, k) {
+                    log(|| format!("Textfeld: {e}"));
+                }
+                continue;
+            }
             let n = line.picks.len();
             for (i, (t, _, on)) in line.picks.iter().enumerate() {
                 let (x, w) = Self::pick_at(i, n);
@@ -310,7 +516,9 @@ impl App {
         }
 
         let y = full - FOOT + 11.0;
-        let hint = if !keys {
+        let hint = if !keys && p.edit.is_some() {
+            tr("Begriffe mit ; trennen, der erste Treffer gilt")
+        } else if !keys {
             ""
         } else if !p.note.is_empty() {
             p.note.as_str()

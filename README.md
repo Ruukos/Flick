@@ -88,6 +88,8 @@ Sound that Windows often cannot play is decoded by Flick itself: Dolby Digital, 
 
 Subtitles inside video files (ASS/SSA, SRT, WebVTT, Blu-ray and DVD) are shown over the picture, using the fonts embedded in the `.mkv` file. They appear on their own if the file marks them as default. Pick another subtitle or audio track from the right-click menu.
 
+To have Flick pick tracks by itself, fill in "Preferred audio" and "Preferred subtitles" in the settings. Separate terms with a semicolon; the first one that matches a track wins, for example `jpn; Japanese` for audio and `SDH eng; eng` for subtitles. A term can be a language code (`en` and `eng` mean the same), a language name or whole words from the track title, and all words of a term have to match. Upper and lower case and brackets do not matter. Tracks that are forced or only cover signs and songs are used last, unless the term asks for them. If nothing matches, Flick behaves as if the field were empty. "Subtitles > Off" in the right-click menu keeps subtitles off until you pick one again or edit the field.
+
 HDR pictures in JPEG XR format (`.jxr`, for example HDR screenshots taken by Windows) are shown in real HDR when HDR is switched on for the monitor. On SDR monitors, in the gallery and with "Copy image" they are converted so that highlights keep their detail.
 
 ## Why it is fast

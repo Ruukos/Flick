@@ -7,6 +7,7 @@ mod crash;
 mod dates;
 mod decode;
 mod disk;
+mod edit;
 mod folders;
 mod hdr;
 mod info;
@@ -192,6 +193,7 @@ struct App {
     /// Eigene Tonspuren und Untertitel zum laufenden Video.
     tracks: Option<tracks::Tracks>,
     subs: tracks::Subs,
+    rules: tracks::Rules,
     sub: Option<SubBitmap>,
     /// Stand eines laufenden Updates.
     updating: Option<String>,
@@ -778,7 +780,7 @@ impl App {
             if v.ready && self.tracks.is_none() {
                 let silent = unsafe { !v.engine.HasAudio().as_bool() };
                 let gain = if self.muted { 0.0 } else { (self.volume as f64 / 100.0).powi(2) };
-                self.tracks = Some(tracks::Tracks::open(&self.path, silent, self.subs, gain));
+                self.tracks = Some(tracks::Tracks::open(&self.path, silent, self.subs, self.rules.clone(), gain));
             }
             log(|| format!("Video bereit {:?}", v.size));
         } else if ev == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE.0 {
@@ -2087,6 +2089,9 @@ impl App {
             return false;
         }
         let input = keys::mods() | vk as keys::Input;
+        if self.panel_edit(vk) {
+            return true;
+        }
         if self.panel.is_some() {
             if !held {
                 self.panel_input(input);
@@ -2583,6 +2588,9 @@ const BTN_W: f32 = 42.0;
 const BTN_H: f32 = 30.0;
 const BTN_M: f32 = 6.0;
 
+/// Bevorzugte Spuren in den Einstellungen: Ton, Untertitel.
+const PREFER: [PCWSTR; 2] = [w!("PreferAudio"), w!("PreferSubtitles")];
+
 const CMD_MUTE: usize = 1;
 const CMD_REPEAT: usize = 2;
 const CMD_DESC: usize = 3;
@@ -3051,6 +3059,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         WM_KEYDOWN => {
             app.key(w.0 as u16, l.0 >> 30 & 1 != 0);
         }
+        WM_CHAR => app.panel_char(w.0 as u16),
         // Alt-Kombinationen. Alt+F4 gehoert immer Windows.
         WM_SYSKEYDOWN => {
             let vk = w.0 as u16;
@@ -3061,7 +3070,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         // Alt allein soll kein (unsichtbares) Fenstermenue oeffnen.
         WM_SYSCOMMAND if w.0 as u32 & 0xfff0 == SC_KEYMENU => {}
         WM_SETCURSOR if l.0 as u32 & 0xffff == HTCLIENT => {
-            SetCursor(if app.cursor_hidden { None } else { LoadCursorW(None, IDC_ARROW).ok() });
+            let c = if app.over_field() { IDC_IBEAM } else { IDC_ARROW };
+            SetCursor(if app.cursor_hidden { None } else { LoadCursorW(None, c).ok() });
             return LRESULT(1);
         }
         WM_ERASEBKGND => return LRESULT(1),
@@ -3276,6 +3286,7 @@ fn run() -> Result<()> {
                 2 => tracks::Subs::On,
                 _ => tracks::Subs::Auto,
             },
+            rules: tracks::Rules { audio: shell::get_text(PREFER[0]), subs: shell::get_text(PREFER[1]) },
             sub: None,
             updating: None,
             updated: false,

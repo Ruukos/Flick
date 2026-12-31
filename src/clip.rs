@@ -16,6 +16,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 
 // ---------- Zwischenablage ----------
@@ -82,6 +83,33 @@ unsafe fn put(formats: &[(u32, Vec<u8>)]) -> Result<()> {
     let r = go();
     let _ = DestroyWindow(h);
     r
+}
+
+pub fn copy_text(t: &str) -> Result<()> {
+    let b = t.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    unsafe { put(&[(CF_UNICODETEXT, b)]) }
+}
+
+/// Text aus der Zwischenablage, bis zum ersten Nullzeichen.
+pub fn get_text() -> Vec<u16> {
+    let read = || unsafe {
+        let h = HGLOBAL(GetClipboardData(CF_UNICODETEXT).ok()?.0);
+        let p = GlobalLock(h) as *const u16;
+        if p.is_null() {
+            return None;
+        }
+        let v = std::slice::from_raw_parts(p, GlobalSize(h) / 2).iter().copied().take_while(|c| *c != 0).collect();
+        let _ = GlobalUnlock(h);
+        Some(v)
+    };
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return vec![];
+        }
+        let v = read();
+        let _ = CloseClipboard();
+        v.unwrap_or_default()
+    }
 }
 
 /// Kopiert die Datei selbst, so wie Strg+C im Explorer.

@@ -122,6 +122,11 @@ const TABLE: &[(&str, &str)] = &[
     ),
     ("Datei in den Papierkorb verschieben?", "Move the file to the Recycle Bin?"),
     ("Nicht mehr nachfragen", "Don't ask again"),
+    ("Ton bevorzugt", "Preferred audio"),
+    ("Untertitel bevorzugt", "Preferred subtitles"),
+    ("zum Beispiel: jpn; Japanisch", "for example: jpn; Japanese"),
+    ("zum Beispiel: SDH eng; eng", "for example: SDH eng; eng"),
+    ("Begriffe mit ; trennen, der erste Treffer gilt", "Separate terms with ; and the first match wins"),
     ("Vor dem Löschen", "Before deleting"),
     ("Abbrechen", "Cancel"),
     ("Sprache", "Language"),
@@ -249,7 +254,7 @@ mod tests {
             include_str!("folders.rs"),
             include_str!("info.rs"),
             include_str!("setup.rs"),
-            include_str!("trash.rs"), include_str!("update.rs"), include_str!("tracks.rs"),
+            include_str!("trash.rs"), include_str!("update.rs"), include_str!("edit.rs"), include_str!("tracks.rs"),
         ];
         let mut n = 0;
         for s in src {

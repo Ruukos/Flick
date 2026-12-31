@@ -218,6 +218,22 @@ pub fn set_setting(name: PCWSTR, v: u32) {
     }
 }
 
+/// Text aus den Einstellungen, leer wenn es ihn nicht gibt.
+pub fn get_text(name: PCWSTR) -> String {
+    let mut buf = [0u16; 1024];
+    let mut n = size_of_val(&buf) as u32;
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, KEY, name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as _), Some(&mut n)) };
+    let len = if r == ERROR_SUCCESS { (n as usize / 2).saturating_sub(1) } else { 0 };
+    String::from_utf16_lossy(&buf[..len])
+}
+
+pub fn set_text(name: PCWSTR, t: &str) {
+    let v: Vec<u16> = t.encode_utf16().chain([0]).collect();
+    unsafe {
+        let _ = RegSetKeyValueW(HKEY_CURRENT_USER, KEY, name, REG_SZ.0, Some(v.as_ptr() as _), v.len() as u32 * 2);
+    }
+}
+
 fn set_str(key: &str, name: &str, val: &str) -> bool {
     let (k, n, v) = (HSTRING::from(key), HSTRING::from(name), wide(Path::new(val)));
     unsafe {

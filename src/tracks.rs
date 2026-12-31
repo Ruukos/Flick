@@ -20,6 +20,7 @@ struct RawStream {
     channels: c_int,
     is_default: c_int,
     forced: c_int,
+    sdh: c_int,
     codec: [c_char; 24],
     lang: [c_char; 16],
     title: [c_char; 128],
@@ -284,6 +285,13 @@ pub enum Subs {
     On,
 }
 
+/// Vorlieben aus den Einstellungen: Begriffe, durch Semikolon getrennt. Der erste, der passt, gewinnt.
+#[derive(Clone, Default)]
+pub struct Rules {
+    pub audio: String,
+    pub subs: String,
+}
+
 pub struct Tracks {
     s: Arc<Shared>,
     pub seen: u32,
@@ -292,7 +300,7 @@ pub struct Tracks {
 
 impl Tracks {
     /// `silent`: Windows findet in der Datei keinen Ton, den es abspielen kann.
-    pub fn open(path: &Path, silent: bool, subs: Subs, gain: f64) -> Tracks {
+    pub fn open(path: &Path, silent: bool, subs: Subs, rules: Rules, gain: f64) -> Tracks {
         let s = Arc::new(Shared {
             quit: AtomicBool::new(false),
             clock: Mutex::new(Clock { base: 0.0, at: Instant::now(), playing: false }),
@@ -307,7 +315,7 @@ impl Tracks {
             image_gen: AtomicU32::new(0),
         });
         let (t, path) = (s.clone(), path.to_path_buf());
-        std::thread::spawn(move || read(t, path, silent, subs));
+        std::thread::spawn(move || read(t, path, silent, subs, rules));
         Tracks { s, seen: 0, own: false }
     }
 
@@ -350,6 +358,15 @@ impl Tracks {
         (c.audio, c.sub)
     }
 
+    /// Wendet eine gerade geaenderte Vorliebe auf das laufende Video an. Ohne Treffer bleibt alles, wie es ist.
+    pub fn prefer(&self, audio: bool, rule: &str) {
+        let hit = wanted(&get(&self.s.streams), audio, rule).map(|s| s.index);
+        if let Some(i) = hit {
+            let mut c = get(&self.s.choice);
+            *(if audio { &mut c.audio } else { &mut c.sub }) = i;
+        }
+    }
+
     pub fn choose_audio(&self, i: i32) {
         get(&self.s.choice).audio = i;
     }
@@ -374,21 +391,64 @@ fn needs_own(s: &Stream) -> bool {
     s.channels > 2 || matches!(s.codec.as_str(), "ac3" | "eac3" | "dts" | "truehd" | "mlp")
 }
 
-fn pick(all: &[Stream], silent: bool, subs: Subs) -> Choice {
+fn words(t: &str) -> Vec<String> {
+    t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(Into::into).collect()
+}
+
+/// Passt jedes Wort des Begriffs zur Spur? Gesucht wird im Sprachkuerzel, im Namen der Sprache und im Titel,
+/// immer nach ganzen Woertern, damit "eng" nicht "Bengali" findet.
+fn fits(s: &Stream, term: &[String]) -> bool {
+    let row = |w: &str| LANGUAGES.iter().find(|l| l.0.split(' ').any(|c| c == w));
+    let code = words(&s.lang);
+    let own = code.first().and_then(|c| row(c));
+    let title = words(&s.title);
+    term.iter().all(|w| {
+        if code.contains(w) {
+            return true;
+        }
+        // Ein Sprachkuerzel meint die Sprache der Spur, egal in welcher Schreibweise. Im Titel zaehlt es nur, wenn die
+        // Datei keine Sprache nennt.
+        if let (Some(r), Some(o)) = (row(w), own) {
+            return r.0 == o.0;
+        }
+        own.is_some_and(|l| words(l.1).contains(w) || words(l.2).contains(w))
+            || title.iter().any(|t| t == w || !w.is_ascii() && t.contains(w.as_str()))
+    })
+}
+
+/// Die Spur, die zum ersten passenden Begriff gehoert.
+fn wanted<'a>(all: &'a [Stream], audio: bool, rule: &str) -> Option<&'a Stream> {
+    rule.split(';').map(words).filter(|t| !t.is_empty()).find_map(|term| {
+        // Spuren nur fuer Schilder und Lieder erst nehmen, wenn es nichts anderes gibt oder danach gefragt ist.
+        let partial = |s: &Stream| {
+            let part = |w: &String| ["signs", "songs", "forced"].contains(&w.as_str());
+            !term.iter().any(part) && (s.forced || words(&s.title).iter().any(part))
+        };
+        all.iter().filter(|s| s.audio == audio && fits(s, &term)).min_by_key(|s| (partial(s), !s.default))
+    })
+}
+
+fn pick(all: &[Stream], silent: bool, subs: Subs, rules: &Rules) -> Choice {
     let first = |audio: bool| {
         all.iter().find(|s| s.audio == audio && s.default).or_else(|| all.iter().find(|s| s.audio == audio))
     };
-    let audio = first(true).filter(|s| silent || needs_own(s)).map_or(-1, |s| s.index);
+    // Bei mehreren Tonspuren entscheidet sonst Windows, welche es spielt. Die gewuenschte kommt dann immer von hier.
+    let many = all.iter().filter(|s| s.audio).count() > 1;
+    let audio = match wanted(all, true, &rules.audio).filter(|_| many) {
+        Some(s) => s.index,
+        None => first(true).filter(|s| silent || needs_own(s)).map_or(-1, |s| s.index),
+    };
+    let rule = wanted(all, false, &rules.subs);
     let sub = match subs {
         Subs::Off => None,
-        Subs::Auto => all.iter().find(|s| !s.audio && (s.default || s.forced)),
-        Subs::On => first(false),
+        Subs::Auto => rule.or_else(|| all.iter().find(|s| !s.audio && (s.default || s.forced))),
+        Subs::On => rule.or_else(|| first(false)),
     };
     Choice { audio, sub: sub.map_or(-1, |s| s.index) }
 }
 
 /// Liest die Datei der Wiedergabe voraus und verteilt Ton und Untertitel.
-fn read(s: Arc<Shared>, path: PathBuf, silent: bool, subs: Subs) {
+fn read(s: Arc<Shared>, path: PathBuf, silent: bool, subs: Subs, rules: Rules) {
     let t = Instant::now();
     let Ok(name) = CString::new(path.to_string_lossy().as_bytes()) else { return };
     let mut p = std::ptr::null_mut();
@@ -400,6 +460,11 @@ fn read(s: Arc<Shared>, path: PathBuf, silent: bool, subs: Subs) {
     let mut all = vec![];
     let mut raw: RawStream = unsafe { std::mem::zeroed() };
     while unsafe { fm_stream(m.0, all.len() as c_int, &mut raw) } == 0 {
+        let mut title = text(&raw.title);
+        // Untertitel fuer Hoergeschaedigte sind oft nur markiert, der Name sagt nichts dazu.
+        if raw.sdh != 0 && !words(&title).iter().any(|w| w == "sdh") {
+            title = if title.is_empty() { "SDH".into() } else { format!("{title}, SDH") };
+        }
         all.push((raw.kind, Stream {
             index: raw.index,
             audio: raw.kind == 0,
@@ -408,12 +473,12 @@ fn read(s: Arc<Shared>, path: PathBuf, silent: bool, subs: Subs) {
             forced: raw.forced != 0,
             codec: text(&raw.codec),
             lang: text(&raw.lang),
-            title: text(&raw.title),
+            title,
         }));
     }
     let other: Vec<_> = all.iter().filter(|x| x.0 == 3).map(|x| x.1.codec.clone()).collect();
     let all: Vec<_> = all.into_iter().filter(|x| x.0 < 2).map(|x| x.1).collect();
-    let start = pick(&all, silent, subs);
+    let start = pick(&all, silent, subs, &rules);
     crate::log(|| {
         let l: Vec<_> = all.iter().map(|s| format!("{} {} {}ch", s.index, s.codec, s.channels)).collect();
         format!("Spuren in {:?}: {l:?}, unbekannt {other:?}, Schriften {}, Windows ohne Ton: {silent}, {start:?}", t.elapsed(), unsafe { fm_fonts(m.0) })
@@ -726,22 +791,64 @@ mod tests {
 
     #[test]
     fn own_sound_only_where_needed() {
-        let one = |c, n| pick(&[stream(1, true, c, n, true)], false, Subs::Auto).audio;
+        let one = |c, n| pick(&[stream(1, true, c, n, true)], false, Subs::Auto, &Rules::default()).audio;
         assert_eq!(one("eac3", 6), 1);
         assert_eq!(one("ac3", 2), 1);
         assert_eq!(one("aac", 6), 1);
         assert_eq!(one("aac", 2), -1);
-        assert_eq!(pick(&[stream(1, true, "opus", 2, true)], true, Subs::Auto).audio, 1);
+        assert_eq!(pick(&[stream(1, true, "opus", 2, true)], true, Subs::Auto, &Rules::default()).audio, 1);
     }
 
     #[test]
     fn subtitles_follow_the_file_or_the_choice() {
         let l = [stream(2, false, "ass", 0, false), stream(3, false, "subrip", 0, false)];
-        assert_eq!(pick(&l, false, Subs::Auto).sub, -1);
-        assert_eq!(pick(&l, false, Subs::On).sub, 2);
+        assert_eq!(pick(&l, false, Subs::Auto, &Rules::default()).sub, -1);
+        assert_eq!(pick(&l, false, Subs::On, &Rules::default()).sub, 2);
         let l = [stream(2, false, "ass", 0, false), stream(3, false, "subrip", 0, true)];
-        assert_eq!(pick(&l, false, Subs::Auto).sub, 3);
-        assert_eq!(pick(&l, false, Subs::Off).sub, -1);
+        assert_eq!(pick(&l, false, Subs::Auto, &Rules::default()).sub, 3);
+        assert_eq!(pick(&l, false, Subs::Off, &Rules::default()).sub, -1);
+    }
+
+    #[test]
+    fn preferred_streams_win() {
+        let make = |index, audio, lang: &str, title: &str| Stream {
+            lang: lang.into(),
+            title: title.into(),
+            ..stream(index, audio, if audio { "aac" } else { "ass" }, 2, false)
+        };
+        let mut l = vec![
+            Stream { default: true, ..make(1, true, "eng", "") },
+            make(2, true, "jpn", "Stereo"),
+            Stream { default: true, ..make(3, false, "eng", "Signs & Songs") },
+            make(4, false, "ben", "Bengali"),
+            make(5, false, "en", "Full"),
+            make(6, false, "eng", "English (SDH)"),
+            make(7, false, "ger", "Sous-titres en Deutsch"),
+        ];
+        let get = |l: &[Stream], a: &str, s: &str, m| {
+            let c = pick(l, false, m, &Rules { audio: a.into(), subs: s.into() });
+            (c.audio, c.sub)
+        };
+        let (a, s) = ("japanese;jpn;[jpn]", "SDH [eng];SDH;[eng];eng;Eng");
+        assert_eq!(get(&l, a, s, Subs::Auto), (2, 6));
+        assert_eq!(get(&l, a, s, Subs::On), (2, 6));
+        assert_eq!(get(&l, a, s, Subs::Off), (2, -1));
+        // Vollstaendige Untertitel vor "Signs", ausser man fragt danach.
+        assert_eq!(get(&l, "", "[eng]", Subs::Auto), (-1, 5));
+        assert_eq!(get(&l, "", "eng signs; eng", Subs::Auto), (-1, 3));
+        // Jede Schreibweise der Sprache, "en" im Titel zaehlt nicht.
+        assert_eq!(get(&l, "Japanisch", "deu", Subs::Auto), (2, 7));
+        assert_eq!(get(&l, "ja", "bengali", Subs::Auto), (2, 4));
+        // Kein Treffer: wie ohne Regel.
+        assert_eq!(get(&l, "kor", " ; ;fre", Subs::Auto), (-1, 3));
+        assert_eq!(get(&l, "eng", "", Subs::Auto), (1, 3));
+        // Ohne Sprachangabe zaehlt der Titel.
+        l[1].lang = "und".into();
+        l[1].title = "[JPN] 日本語音声".into();
+        assert_eq!(get(&l, "jpn", "", Subs::Auto).0, 2);
+        assert_eq!(get(&l, "日本語", "", Subs::Auto).0, 2);
+        // Eine einzige Spur, die Windows kann, bleibt bei Windows.
+        assert_eq!(get(&l[..1], "eng", "", Subs::Auto).0, -1);
     }
 
     #[test]

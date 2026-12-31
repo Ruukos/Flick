@@ -12,7 +12,7 @@
 
 typedef struct {
     int index, kind; // kind: 0 Ton, 1 Untertitel
-    int channels, is_default, forced;
+    int channels, is_default, forced, sdh;
     char codec[24], lang[16], title[128];
 } FmStream;
 
@@ -97,6 +97,7 @@ int fm_stream(Media *m, int i, FmStream *s) {
     s->channels = p->ch_layout.nb_channels;
     s->is_default = !!(st->disposition & AV_DISPOSITION_DEFAULT);
     s->forced = !!(st->disposition & AV_DISPOSITION_FORCED);
+    s->sdh = !!(st->disposition & AV_DISPOSITION_HEARING_IMPAIRED);
     av_strlcpy(s->codec, avcodec_get_name(p->codec_id), sizeof s->codec);
     tag(st->metadata, "language", s->lang, sizeof s->lang);
     tag(st->metadata, "title", s->title, sizeof s->title);
