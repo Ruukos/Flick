@@ -56,8 +56,10 @@ Flick is not code-signed, so Windows may show a "Windows protected your PC" warn
 | Shift + middle click | mute / unmute |
 | Volume slider at the bottom right (video) | drag, click or use the wheel over it; click the speaker to mute |
 | Move the mouse to the top right corner | shows minimize, maximize and close |
-| Click / double-click a video | pause / full screen |
-| Double-click a photo | 100 % / fit to window |
+| Click / double-click a video | pause / full screen; if the video is zoomed in, a double-click shows all of it again |
+| Double-click a photo | zoom in at the mouse (100 %, at least twice the size) / fit to window |
+| Double-click, hold the second click and drag | zoom steplessly at that point: down zooms in, up zooms out (photos and videos) |
+| Two fingers on a touchscreen | pinch to zoom, move both fingers to pan |
 | Move the mouse to the left edge (or the right one, see below) | folder bar: the wheel scrolls through the folders, a click opens one, a double-click shows its subfolders, a right-click goes up one level |
 | Move the mouse to the top center | file name with details: resolution, size, dates, camera and exposure, or length, frame rate, codec and bit rate |
 | Move the mouse to the bottom edge | gallery, plus timeline and volume slider for videos |

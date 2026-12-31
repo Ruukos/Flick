@@ -56,6 +56,7 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Input::Touch::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -162,6 +163,8 @@ enum Drag {
     /// Galerie an der Maus: Startpunkt, schon bewegt?
     Strip(i32, bool),
     Pan(i32, i32),
+    /// Zweiter Klick eines Doppelklicks: Stelle, letzte Hoehe, schon gezogen? Ziehen zoomt stufenlos.
+    Zoom(i32, i32, i32, bool),
     Seek,
     Volume,
     /// Fensterknopf gedrueckt, zaehlt erst beim Loslassen darauf.
@@ -197,6 +200,8 @@ struct App {
     rules: tracks::Rules,
     /// Videos dort fortsetzen, wo sie zuletzt verlassen wurden.
     resume: bool,
+    /// Mitte und Abstand der Finger beim Zoomen auf dem Touchscreen.
+    pinch: Option<((f32, f32), f32)>,
     sub: Option<SubBitmap>,
     /// Stand eines laufenden Updates.
     updating: Option<String>,
@@ -872,14 +877,44 @@ impl App {
         let Some((w, h, _, video)) = self.content() else { return };
         let fit = self.fit(w, h, video);
         let (zoom, pan) = self.aim;
-        let mut new = (zoom * factor).clamp(1.0, (8.0 / fit).max(1.0));
-        if new < 1.001 {
-            new = 1.0;
+        let c = (x - self.size.0 / 2.0, y - self.view_h() / 2.0);
+        let (new, pan) = anchored(zoom, pan, factor, (8.0 / fit).max(1.0), c, c);
+        self.zoom_to(new, pan);
+        self.load_full();
+    }
+
+    /// Zoomt ohne Nachgleiten. Was unter `from` lag, liegt danach unter `to`.
+    fn zoom_now(&mut self, factor: f32, from: (f32, f32), to: (f32, f32)) {
+        let Some((w, h, _, video)) = self.content() else { return };
+        let fit = self.fit(w, h, video);
+        let mid = (self.size.0 / 2.0, self.view_h() / 2.0);
+        let c = |p: (f32, f32)| (p.0 - mid.0, p.1 - mid.1);
+        self.aim = anchored(self.zoom, self.pan, factor, (8.0 / fit).max(1.0), c(from), c(to));
+        (self.zoom, self.pan) = self.aim;
+        self.clamp_pan();
+        self.load_full();
+    }
+
+    /// Zwei Finger auf dem Touchscreen. None: Geste zu Ende.
+    fn pinch(&mut self, now: Option<((f32, f32), f32)>) {
+        let old = std::mem::replace(&mut self.pinch, now.filter(|p| p.1 > 0.0 && self.panel.is_none()));
+        if let (Some(a), Some(b)) = (old, self.pinch) {
+            self.zoom_now(b.1 / a.1, a.0, b.0);
         }
-        let k = new / zoom;
-        let (cx, cy) = (x - self.size.0 / 2.0, y - self.view_h() / 2.0);
-        self.zoom_to(new, (cx - (cx - pan.0) * k, cy - (cy - pan.1) * k));
-        if new > 1.0 && self.kind == Kind::Image {
+    }
+
+    /// Doppelklick: hinein bis zur Originalgroesse, mindestens aber doppelt so gross, und wieder zurueck.
+    fn zoom_toggle(&mut self, x: i32, y: i32) {
+        if self.aim.0 > 1.0 {
+            self.zoom_to(1.0, (0.0, 0.0));
+        } else if let Some((w, h, _, v)) = self.content() {
+            self.zoom_at((1.0 / self.fit(w, h, v)).max(2.0), x as f32, y as f32);
+        }
+    }
+
+    /// Vergroessert reicht das verkleinerte Foto nicht mehr.
+    fn load_full(&mut self) {
+        if self.aim.0 > 1.0 && self.kind == Kind::Image {
             self.cache.st.lock().unwrap().want_full = Some(self.path.clone());
             self.cache.wake();
         }
@@ -2438,6 +2473,12 @@ impl App {
                 self.mouse_move_pan(x, y);
             }
             Drag::Pan(..) => self.mouse_move_pan(x, y),
+            Drag::Zoom(px, py, last, moved) if moved || (y - py).abs() > 4 => {
+                // Nach unten groesser, nach oben kleiner, wie in Karten-Apps.
+                let at = (px as f32, py as f32);
+                self.zoom_now(((y - last) as f32 / (150.0 * self.dpi)).exp(), at, at);
+                self.drag = Drag::Zoom(px, py, y, true);
+            }
             Drag::Seek => self.seek_to(x),
             Drag::Volume => self.volume_to(x),
             _ => {}
@@ -2480,19 +2521,13 @@ impl App {
                 self.fling = (x, Instant::now(), 0.0);
                 self.free_strip(Motion::Drag);
             }
-        } else if double && self.kind == Kind::Video {
+        } else if double {
             // Hat der erste Klick pausiert, das hier rueckgaengig machen.
             if std::mem::take(&mut self.click_paused) {
                 self.toggle_pause();
             }
-            post(self.hwnd, WM_FULLSCREEN);
-        } else if double && self.kind == Kind::Image {
-            // Doppelklick: Originalgroesse und zurueck.
-            if self.aim.0 > 1.0 {
-                self.zoom_to(1.0, (0.0, 0.0));
-            } else if let Some((w, h, _, v)) = self.content() {
-                self.zoom_at(1.0 / self.fit(w, h, v), x as f32, y as f32);
-            }
+            // Erst beim Loslassen steht fest, ob gezogen wurde.
+            self.drag = Drag::Zoom(x, y, y, false);
         } else if self.stop_and_dismiss() {
             self.click_paused = false;
             self.dirty = true;
@@ -2512,6 +2547,9 @@ impl App {
                 self.toggle_pause();
                 self.click_paused = true;
             }
+            // Ein vergroessertes Video zeigt der Doppelklick erst wieder ganz.
+            Drag::Zoom(_, _, _, false) if self.kind == Kind::Video && self.aim.0 <= 1.0 => post(self.hwnd, WM_FULLSCREEN),
+            Drag::Zoom(x, y, _, false) => self.zoom_toggle(x, y),
             Drag::Volume => self.save(),
             Drag::Button(i) if self.button_at(self.mouse.0, self.mouse.1) == Some(i) => self.press_button(i),
             Drag::Strip(_, true) => self.drop_strip(),
@@ -2719,6 +2757,14 @@ struct Seek {
 }
 
 type Pan = (f32, f32);
+
+/// Neuer Zoom samt Verschiebung, bei dem der Punkt `from` nach `to` wandert. Beide gemessen von der Bildmitte.
+fn anchored(zoom: f32, pan: Pan, factor: f32, max: f32, from: Pan, to: Pan) -> (f32, Pan) {
+    let new = (zoom * factor).clamp(1.0, max);
+    let new = if new < 1.001 { 1.0 } else { new };
+    let k = new / zoom;
+    (new, (to.0 - (from.0 - pan.0) * k, to.1 - (from.1 - pan.1) * k))
+}
 
 /// Ein Schritt des weichen Zooms. Der Zoom laeuft gleichmaessig in Prozent, die Verschiebung im selben
 /// Verhaeltnis mit, sonst wandert der Punkt unter der Maus.
@@ -3092,6 +3138,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         WM_INFO => app.info_found(*Box::from_raw(l.0 as *mut info::Info)),
         WM_FOLDERS => app.rail_found(*Box::from_raw(l.0 as *mut folders::Found)),
         WM_MOUSEMOVE => app.mouse_move(xy(l).0, xy(l).1),
+        // Zwei Finger zoomen. Alles andere bleibt Mausbedienung, auch ein einzelner Finger.
+        WM_GESTURENOTIFY => {
+            let only = |id: GESTURECONFIG_ID, on: bool| GESTURECONFIG { dwID: id, dwWant: on as u32, dwBlock: !on as u32 };
+            let all = [only(GID_ZOOM, true), only(GID_PAN, false), only(GID_ROTATE, false), only(GID_TWOFINGERTAP, false), only(GID_PRESSANDTAP, false)];
+            let _ = SetGestureConfig(hwnd, 0, &all, size_of::<GESTURECONFIG>() as u32);
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        WM_GESTURE => {
+            let h = HGESTUREINFO(l.0 as _);
+            let mut g = GESTUREINFO { cbSize: size_of::<GESTUREINFO>() as u32, ..Default::default() };
+            if GetGestureInfo(h, &mut g).is_err() || g.dwID != GID_ZOOM.0 {
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
+            let mut p = POINT { x: g.ptsLocation.x as i32, y: g.ptsLocation.y as i32 };
+            let _ = ScreenToClient(hwnd, &mut p);
+            if g.dwFlags & GF_BEGIN != 0 {
+                app.pinch(None);
+            }
+            app.pinch(Some(((p.x as f32, p.y as f32), g.ullArguments as u32 as f32)));
+            if g.dwFlags & GF_END != 0 {
+                app.pinch(None);
+            }
+            let _ = CloseGestureInfoHandle(h);
+        }
         WM_KEYDOWN => {
             app.key(w.0 as u16, l.0 >> 30 & 1 != 0);
         }
@@ -3325,6 +3395,7 @@ fn run() -> Result<()> {
                 _ => tracks::Subs::Auto,
             },
             rules: tracks::Rules { audio: shell::get_text(PREFER[0]), subs: shell::get_text(PREFER[1]) },
+            pinch: None,
             resume: shell::get_setting(w!("Resume"), 0) != 0,
             sub: None,
             updating: None,
@@ -3535,6 +3606,17 @@ mod tests {
             assert!(n < 60);
         }
         assert!(n > 5);
+    }
+
+    #[test]
+    fn zwei_finger_halten_das_bild_fest() {
+        // Finger gehen auseinander und wandern dabei: der Punkt unter ihrer Mitte wandert mit.
+        let (z, p) = super::anchored(1.5, (20.0, -10.0), 2.0, 8.0, (100.0, 50.0), (130.0, 40.0));
+        assert_eq!(z, 3.0);
+        let (a, b) = (((100.0 - 20.0) / 1.5, (50.0 + 10.0) / 1.5), ((130.0 - p.0) / z, (40.0 - p.1) / z));
+        assert!((a.0 - b.0 as f64).abs() < 1e-3 && (a.1 - b.1 as f64).abs() < 1e-3, "{a:?} {b:?}");
+        assert_eq!(super::anchored(2.0, (0.0, 0.0), 0.1, 8.0, (0.0, 0.0), (0.0, 0.0)).0, 1.0);
+        assert_eq!(super::anchored(2.0, (0.0, 0.0), 9.0, 8.0, (0.0, 0.0), (0.0, 0.0)).0, 8.0);
     }
 
     #[test]
