@@ -955,7 +955,7 @@ impl App {
         unsafe {
             d.BeginDraw();
             d.SetTransform(&Matrix3x2::identity());
-            let [cr, cg, cb, ca] = if self.gfx.alpha && !(self.full && self.kind == Kind::Video) {
+            let [cr, cg, cb, ca] = if (self.gfx.alpha || self.backdrop.solid()) && !(self.full && self.kind == Kind::Video) {
                 self.backdrop.tint()
             } else {
                 Backdrop::Black.tint()
@@ -2832,6 +2832,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         WM_PAINT => {
             let _ = ValidateRect(Some(hwnd), None);
             app.dirty = true;
+        }
+        // Hier kommt eine neue Akzentfarbe von Windows an.
+        WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+            app.dirty |= backdrop::read_accent();
+            return DefWindowProcW(hwnd, msg, w, l);
         }
         // Auch das Ein- und Ausschalten von HDR kommt hier an.
         WM_DISPLAYCHANGE => {

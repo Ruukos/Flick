@@ -85,6 +85,7 @@ const TABLE: &[(&str, &str)] = &[
     ("Acryl", "Acrylic"),
     ("Transparent", "Transparent"),
     ("Schwarz", "Black"),
+    ("Akzent", "Accent"),
     ("Acryl stark", "Strong acrylic"),
     ("Die Verbindung zur Grafikkarte ist abgebrochen.", "The connection to the graphics card was lost."),
     ("Einstellungen …", "Settings …"),

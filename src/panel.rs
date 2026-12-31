@@ -2,7 +2,7 @@
 use super::*;
 use crate::keys::{is_modifier, is_wheel, text, Bindings, Input, ACTIONS};
 
-const W: f32 = 580.0;
+const W: f32 = 660.0;
 const HEAD: f32 = 52.0;
 const ROW: f32 = 28.0;
 const FOOT: f32 = 52.0;

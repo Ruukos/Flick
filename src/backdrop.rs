@@ -1,4 +1,5 @@
-//! Fensterhintergrund: Acryl, durchsichtig oder schwarz.
+//! Fensterhintergrund: Acryl, durchsichtig, schwarz oder dunkel in der Akzentfarbe von Windows.
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -8,6 +9,7 @@ use windows::System::{DispatcherQueue, DispatcherQueueController};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::System::Registry::*;
 use windows::Win32::System::WinRT::Composition::*;
 use windows::Win32::System::WinRT::Graphics::Direct2D::*;
 use windows::Win32::System::WinRT::*;
@@ -23,14 +25,17 @@ pub enum Backdrop {
     Black,
     /// Staerker weichgezeichnet: offizielle Schnittstelle Windows.UI.Composition als eigene Ebene hinter dem Bild.
     Layered,
+    /// Immer dunkel, leicht in der Akzentfarbe von Windows getoent.
+    Accent,
 }
 
-pub const BACKDROPS: [(Backdrop, &str); 4] =
+pub const BACKDROPS: [(Backdrop, &str); 5] =
     [
         (Backdrop::Acrylic, "Acryl"),
         (Backdrop::Transparent, "Transparent"),
         (Backdrop::Black, "Schwarz"),
         (Backdrop::Layered, "Acryl stark"),
+        (Backdrop::Accent, "Akzent"),
     ];
 
 impl Backdrop {
@@ -40,8 +45,37 @@ impl Backdrop {
             Backdrop::Acrylic | Backdrop::Layered => [0.06, 0.06, 0.06, 0.30],
             Backdrop::Transparent => [0.0, 0.0, 0.0, 0.40],
             Backdrop::Black => [0.0, 0.0, 0.0, 1.0],
+            Backdrop::Accent => {
+                let c = ACCENT.load(Relaxed);
+                let mix = |shift: u32| 0.07 + 0.11 * ((c >> shift) & 255) as f32 / 255.0;
+                [mix(0), mix(8), mix(16), 1.0]
+            }
         }
     }
+
+    pub fn solid(self) -> bool {
+        matches!(self, Backdrop::Black | Backdrop::Accent)
+    }
+}
+
+/// Akzentfarbe als 0xAABBGGRR, vorbelegt mit dem Blau, das Windows mitbringt.
+static ACCENT: AtomicU32 = AtomicU32::new(0xFFD4_7800);
+
+/// Liest die Akzentfarbe von Windows. Liefert true, wenn sie sich geaendert hat.
+pub fn read_accent() -> bool {
+    let (mut v, mut n) = (0u32, 4u32);
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\DWM"),
+            w!("AccentColor"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut _ as _),
+            Some(&mut n),
+        )
+    };
+    r == ERROR_SUCCESS && ACCENT.swap(v, Relaxed) != v
 }
 
 unsafe fn attr(hwnd: HWND, a: DWMWINDOWATTRIBUTE, v: u32) -> Result<()> {
@@ -50,6 +84,7 @@ unsafe fn attr(hwnd: HWND, a: DWMWINDOWATTRIBUTE, v: u32) -> Result<()> {
 
 /// Einmalig: dunkle Darstellung, keine farbige Rahmenlinie.
 pub fn init(hwnd: HWND) {
+    read_accent();
     unsafe {
         let _ = attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
         let _ = attr(hwnd, DWMWA_BORDER_COLOR, 0xFFFF_FFFE);

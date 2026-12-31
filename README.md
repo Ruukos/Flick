@@ -62,7 +62,7 @@ The default is date taken, newest first. The date is read from the files themsel
 
 ## Background
 
-Acrylic, Transparent or Black. "Strong acrylic" blurs more heavily and uses the official Windows interface. Windows turns acrylic off when transparency effects are disabled or energy saver is on.
+Acrylic, Transparent, Black or Accent. "Accent" is a solid dark background with a slight tint of the Windows accent color. It stays dark in the light mode of Windows and follows when you change the accent color. "Strong acrylic" blurs more heavily and uses the official Windows interface. Windows turns acrylic off when transparency effects are disabled or energy saver is on.
 
 ## Formats
 
