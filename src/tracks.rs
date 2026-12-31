@@ -82,7 +82,7 @@ pub struct Stream {
 impl Stream {
     /// Text fuers Menue, zum Beispiel "Deutsch, Dolby Digital Plus 5.1".
     pub fn label(&self, n: usize) -> String {
-        let lang = language(&self.lang);
+        let lang = language(&self.lang, crate::lang::german());
         let mut t = if lang.is_empty() { format!("{n}") } else { lang };
         if !self.title.is_empty() && self.title != t {
             t = format!("{t}, {}", self.title);
@@ -109,23 +109,99 @@ impl Stream {
     }
 }
 
-/// Sprachname in der Sprache von Windows, sonst das Kuerzel selbst.
-fn language(code: &str) -> String {
-    use windows::Win32::Globalization::*;
-    if code.is_empty() || code == "und" {
+/// Kuerzel, wie sie in Videodateien stehen, mit englischem und deutschem Namen. Windows kennt die dreistelligen nicht
+/// und nennt Namen nur in seiner eigenen Sprache.
+#[rustfmt::skip]
+const LANGUAGES: &[(&str, &str, &str)] = &[
+    ("en eng", "English", "Englisch"),
+    ("de deu ger", "German", "Deutsch"),
+    ("fr fra fre", "French", "Französisch"),
+    ("es spa", "Spanish", "Spanisch"),
+    ("it ita", "Italian", "Italienisch"),
+    ("pt por", "Portuguese", "Portugiesisch"),
+    ("nl nld dut", "Dutch", "Niederländisch"),
+    ("ja jpn", "Japanese", "Japanisch"),
+    ("zh zho chi cmn", "Chinese", "Chinesisch"),
+    ("yue", "Cantonese", "Kantonesisch"),
+    ("ko kor", "Korean", "Koreanisch"),
+    ("ru rus", "Russian", "Russisch"),
+    ("uk ukr", "Ukrainian", "Ukrainisch"),
+    ("be bel", "Belarusian", "Belarussisch"),
+    ("pl pol", "Polish", "Polnisch"),
+    ("cs ces cze", "Czech", "Tschechisch"),
+    ("sk slk slo", "Slovak", "Slowakisch"),
+    ("sl slv", "Slovenian", "Slowenisch"),
+    ("hr hrv", "Croatian", "Kroatisch"),
+    ("sr srp", "Serbian", "Serbisch"),
+    ("bs bos", "Bosnian", "Bosnisch"),
+    ("mk mkd mac", "Macedonian", "Mazedonisch"),
+    ("bg bul", "Bulgarian", "Bulgarisch"),
+    ("ro ron rum", "Romanian", "Rumänisch"),
+    ("hu hun", "Hungarian", "Ungarisch"),
+    ("el ell gre", "Greek", "Griechisch"),
+    ("tr tur", "Turkish", "Türkisch"),
+    ("ar ara", "Arabic", "Arabisch"),
+    ("he heb", "Hebrew", "Hebräisch"),
+    ("fa fas per", "Persian", "Persisch"),
+    ("ur urd", "Urdu", "Urdu"),
+    ("hi hin", "Hindi", "Hindi"),
+    ("bn ben", "Bengali", "Bengalisch"),
+    ("pa pan", "Punjabi", "Punjabi"),
+    ("ta tam", "Tamil", "Tamil"),
+    ("te tel", "Telugu", "Telugu"),
+    ("kn kan", "Kannada", "Kannada"),
+    ("ml mal", "Malayalam", "Malayalam"),
+    ("mr mar", "Marathi", "Marathi"),
+    ("gu guj", "Gujarati", "Gujarati"),
+    ("th tha", "Thai", "Thailändisch"),
+    ("vi vie", "Vietnamese", "Vietnamesisch"),
+    ("id ind", "Indonesian", "Indonesisch"),
+    ("ms msa may", "Malay", "Malaiisch"),
+    ("fil tgl", "Filipino", "Filipino"),
+    ("sv swe", "Swedish", "Schwedisch"),
+    ("no nor", "Norwegian", "Norwegisch"),
+    ("nb nob", "Norwegian (Bokmål)", "Norwegisch (Bokmål)"),
+    ("nn nno", "Norwegian (Nynorsk)", "Norwegisch (Nynorsk)"),
+    ("da dan", "Danish", "Dänisch"),
+    ("fi fin", "Finnish", "Finnisch"),
+    ("is isl ice", "Icelandic", "Isländisch"),
+    ("et est", "Estonian", "Estnisch"),
+    ("lv lav", "Latvian", "Lettisch"),
+    ("lt lit", "Lithuanian", "Litauisch"),
+    ("ca cat", "Catalan", "Katalanisch"),
+    ("eu eus baq", "Basque", "Baskisch"),
+    ("gl glg", "Galician", "Galicisch"),
+    ("ga gle", "Irish", "Irisch"),
+    ("cy cym wel", "Welsh", "Walisisch"),
+    ("sq sqi alb", "Albanian", "Albanisch"),
+    ("hy hye arm", "Armenian", "Armenisch"),
+    ("ka kat geo", "Georgian", "Georgisch"),
+    ("az aze", "Azerbaijani", "Aserbaidschanisch"),
+    ("kk kaz", "Kazakh", "Kasachisch"),
+    ("uz uzb", "Uzbek", "Usbekisch"),
+    ("mn mon", "Mongolian", "Mongolisch"),
+    ("af afr", "Afrikaans", "Afrikaans"),
+    ("sw swa", "Swahili", "Suaheli"),
+    ("ne nep", "Nepali", "Nepalesisch"),
+    ("si sin", "Sinhala", "Singhalesisch"),
+    ("my mya bur", "Burmese", "Birmanisch"),
+    ("km khm", "Khmer", "Khmer"),
+    ("lo lao", "Lao", "Laotisch"),
+    ("bo bod tib", "Tibetan", "Tibetisch"),
+    ("la lat", "Latin", "Latein"),
+];
+
+/// Sprachname in der Sprache von Flick. Unbekanntes bleibt als Kuerzel stehen, "pt-BR" behaelt sein Land.
+fn language(code: &str, german: bool) -> String {
+    let (base, region) = code.split_once(['-', '_']).unwrap_or((code, ""));
+    let base = base.to_ascii_lowercase();
+    // Nicht angegeben, mehrere, keine Sprache.
+    if ["", "und", "mul", "zxx", "mis"].contains(&base.as_str()) {
         return String::new();
     }
-    // Matroska und MP4 benutzen teils die alten bibliografischen Kuerzel.
-    let c = match code {
-        "ger" => "deu", "fre" => "fra", "dut" => "nld", "cze" => "ces", "chi" => "zho", "gre" => "ell", "rum" => "ron",
-        "slo" => "slk", "per" => "fas", "ice" => "isl", "alb" => "sqi", "arm" => "hye", "baq" => "eus", "geo" => "kat",
-        "mac" => "mkd", "may" => "msa", "bur" => "mya", "wel" => "cym", "tib" => "bod",
-        c => c,
-    };
-    let mut b = [0u16; 128];
-    let n = unsafe { GetLocaleInfoEx(&HSTRING::from(c), LOCALE_SLOCALIZEDLANGUAGENAME, Some(&mut b)) };
-    let s = if n > 1 { String::from_utf16_lossy(&b[..n as usize - 1]) } else { String::new() };
-    if s.is_empty() { code.into() } else { s }
+    let Some(l) = LANGUAGES.iter().find(|l| l.0.split(' ').any(|c| c == base)) else { return code.into() };
+    let name = if german { l.2 } else { l.1 };
+    if region.is_empty() { name.into() } else { format!("{name} ({region})") }
 }
 
 /// Fertig gezeichneter Untertitel. Liegt in einer gedachten Flaeche von `canvas`, die auf dem Videobild liegt.
@@ -666,6 +742,22 @@ mod tests {
         let l = [stream(2, false, "ass", 0, false), stream(3, false, "subrip", 0, true)];
         assert_eq!(pick(&l, false, Subs::Auto).sub, 3);
         assert_eq!(pick(&l, false, Subs::Off).sub, -1);
+    }
+
+    #[test]
+    fn languages_have_names() {
+        assert_eq!(language("eng", false), "English");
+        assert_eq!(language("eng", true), "Englisch");
+        assert_eq!(language("ger", false), "German");
+        assert_eq!(language("deu", true), "Deutsch");
+        assert_eq!(language("pt-BR", false), "Portuguese (BR)");
+        assert_eq!(language("qaa", true), "qaa");
+        assert_eq!(language("und", true), "");
+        let mut all: Vec<_> = LANGUAGES.iter().flat_map(|l| l.0.split(' ')).collect();
+        let n = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), n);
     }
 
     #[test]
