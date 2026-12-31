@@ -117,12 +117,16 @@ fn question(hwnd: HWND, path: &Path, bin: bool) -> (bool, bool) {
     };
     let (head, yes) = (HSTRING::from(head), HSTRING::from(tr("Löschen")));
     let quiet = HSTRING::from(tr("Nicht mehr nachfragen"));
-    let buttons = [TASKDIALOG_BUTTON { nButtonID: YES, pszButtonText: PCWSTR(yes.as_ptr()) }];
+    // Der eingebaute Knopf stuende immer in der Sprache von Windows da.
+    let no = HSTRING::from(tr("Abbrechen"));
+    let buttons = [
+        TASKDIALOG_BUTTON { nButtonID: YES, pszButtonText: PCWSTR(yes.as_ptr()) },
+        TASKDIALOG_BUTTON { nButtonID: IDCANCEL.0, pszButtonText: PCWSTR(no.as_ptr()) },
+    ];
     let mut c = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
         hwndParent: hwnd,
         dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
-        dwCommonButtons: TDCBF_CANCEL_BUTTON,
         pszWindowTitle: w!("Flick"),
         pszMainInstruction: PCWSTR(head.as_ptr()),
         pszContent: PCWSTR(name.as_ptr()),

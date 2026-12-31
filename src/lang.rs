@@ -1,11 +1,48 @@
-//! Sprache der Oberflaeche: folgt der Windows-Anzeigesprache, Deutsch oder sonst Englisch.
-use std::sync::OnceLock;
+//! Sprache der Oberflaeche: Deutsch oder Englisch, ohne eigene Auswahl nach der Windows-Anzeigesprache.
+use crate::shell::{get_setting, set_setting};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use windows::core::w;
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
+/// Auswahl in den Einstellungen, die Nummern stehen in der Registry.
+pub const WINDOWS: u32 = 0;
+pub const GERMAN: u32 = 1;
+pub const ENGLISH: u32 = 2;
+
+const UNKNOWN: u32 = u32::MAX;
+static CHOICE: AtomicU32 = AtomicU32::new(UNKNOWN);
+/// Die Sprache, die sich daraus ergibt.
+static NOW: AtomicU32 = AtomicU32::new(UNKNOWN);
+
+pub fn choice() -> u32 {
+    if CHOICE.load(Relaxed) == UNKNOWN {
+        apply(get_setting(w!("Language"), WINDOWS));
+    }
+    CHOICE.load(Relaxed)
+}
+
+/// Gilt sofort und bleibt gespeichert.
+pub fn choose(c: u32) {
+    apply(c);
+    set_setting(w!("Language"), c);
+}
+
+fn apply(c: u32) {
+    let (c, now) = match c {
+        GERMAN | ENGLISH => (c, c),
+        // Die unteren 10 Bit sind die Hauptsprache, 7 steht fuer Deutsch (auch at, ch, li, lu).
+        _ if unsafe { GetUserDefaultUILanguage() } & 0x3ff == 7 => (WINDOWS, GERMAN),
+        _ => (WINDOWS, ENGLISH),
+    };
+    NOW.store(now, Relaxed);
+    CHOICE.store(c, Relaxed);
+}
+
 pub fn german() -> bool {
-    static DE: OnceLock<bool> = OnceLock::new();
-    // Die unteren 10 Bit sind die Hauptsprache, 7 steht fuer Deutsch (auch at, ch, li, lu).
-    *DE.get_or_init(|| unsafe { GetUserDefaultUILanguage() } & 0x3ff == 7)
+    if NOW.load(Relaxed) == UNKNOWN {
+        choice();
+    }
+    NOW.load(Relaxed) == GERMAN
 }
 
 /// Uebersetzt einen Oberflaechentext. Der deutsche Text ist zugleich der Schluessel.
@@ -71,6 +108,9 @@ const TABLE: &[(&str, &str)] = &[
     ("Datei in den Papierkorb verschieben?", "Move the file to the Recycle Bin?"),
     ("Nicht mehr nachfragen", "Don't ask again"),
     ("Vor dem Löschen", "Before deleting"),
+    ("Abbrechen", "Cancel"),
+    ("Sprache", "Language"),
+    ("Wie Windows", "Same as Windows"),
     ("Nachfragen", "Ask"),
     ("Nicht nachfragen", "Don't ask"),
     ("Bild kopieren", "Copy image"),

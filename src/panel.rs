@@ -9,7 +9,7 @@ const FOOT: f32 = 52.0;
 const H: f32 = HEAD + ROW * ACTIONS.len() as f32 + FOOT;
 /// Zeilen der Einstellungen. Die Auswahl teilt sich die Breite rechts vom Namen.
 const LINE: f32 = 44.0;
-const LINES: usize = 7;
+const LINES: usize = 8;
 const PICK_X: f32 = SLOT_X[0];
 const PICK_W: f32 = W - 24.0 - PICK_X;
 const SLOT_X: [f32; 2] = [196.0, 380.0];
@@ -89,6 +89,13 @@ impl App {
                     (tr("Nachfragen").into(), CMD_ASK, self.ask_delete),
                     (tr("Nicht nachfragen").into(), CMD_ASK + 1, !self.ask_delete),
                 ],
+            },
+            Line {
+                label: tr("Sprache"),
+                // Die Sprachen heissen in jeder Sprache gleich, damit man zurueckfindet.
+                picks: [(lang::WINDOWS, tr("Wie Windows")), (lang::GERMAN, "Deutsch"), (lang::ENGLISH, "English")]
+                    .map(|(c, t)| (t.into(), CMD_LANG + c as usize, c == lang::choice()))
+                    .to_vec(),
             },
             Line { label: tr("Tastenbelegung"), picks: vec![(tr("Anpassen …").into(), CMD_KEYS, false)] },
         ]

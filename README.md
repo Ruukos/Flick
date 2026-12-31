@@ -42,7 +42,7 @@ Keyboard: left/right arrow or `A`/`D` to browse, Home/End to jump to the first o
 
 Keys, mouse buttons and wheel combinations can be changed: right-click, "Settings …", then "Customize …". Click a field and press the new input, or right-click a field to clear it. Each input can only be used once.
 
-The settings (right-click, "Settings …") also hold the background, the gallery, the side of the folder bar (left, right, off), the seek step (1 to 60 seconds), whether to ask before deleting and whether the file name shows briefly at the top when a file opens.
+The settings (right-click, "Settings …") also hold the background, the gallery, the side of the folder bar (left, right, off), the seek step (1 to 60 seconds), whether to ask before deleting, the language and whether the file name shows briefly at the top when a file opens.
 
 "Copy file" works like Ctrl+C in Explorer. "Copy image" puts the picture itself on the clipboard at full resolution, ready to paste into Paint or a chat. If you edit the current file in another program, Flick reloads it when you come back.
 
@@ -54,7 +54,7 @@ The window briefly fades in and out when opening and closing, and zooming glides
 
 ## Language
 
-Flick follows the Windows display language: German on German systems, English everywhere else.
+Flick follows the Windows display language: German on German systems, English everywhere else. You can also pick German or English yourself in the settings under "Language"; the change applies at once.
 
 ## Sorting
 

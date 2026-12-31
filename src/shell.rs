@@ -273,6 +273,8 @@ pub fn reveal(p: &Path) {
 }
 
 pub fn unregister() {
+    // Die gewaehlte Sprache merken, bevor die Einstellungen weg sind.
+    crate::lang::choice();
     unsafe {
         for e in IMAGES.iter().chain(RAWS).chain(VIDEOS) {
             let k = HSTRING::from(format!("Software\\Classes\\.{e}\\OpenWithProgids"));

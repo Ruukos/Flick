@@ -2038,6 +2038,11 @@ impl App {
                 self.title.show();
             }
             c if c == CMD_ASK || c == CMD_ASK + 1 => self.ask_delete = c == CMD_ASK,
+            c if (CMD_LANG..=CMD_LANG + lang::ENGLISH as usize).contains(&c) => {
+                lang::choose((c - CMD_LANG) as u32);
+                // Die Angaben zur Datei stehen noch in der alten Sprache da.
+                self.info = None;
+            }
             c if (CMD_STEP..CMD_STEP + STEPS.len()).contains(&c) => {
                 self.seek_step = STEPS[c - CMD_STEP];
             }
@@ -2395,6 +2400,7 @@ const CMD_DELETE: usize = 13;
 const CMD_FOLDERS: usize = 20;
 const CMD_NAME: usize = 30;
 const CMD_ASK: usize = 40;
+const CMD_LANG: usize = 45;
 const CMD_STEP: usize = 50;
 const CMD_SORT: usize = 100;
 const CMD_BACK: usize = 200;
