@@ -7,11 +7,22 @@ A minimal, fast photo and video viewer for Windows 10/11 (x64). One single file,
 
 | | |
 |--|--|
-| ![Folder bar at the left edge](docs/folders.jpg)<br>Folder bar | ![Video with timeline and volume slider](docs/video.jpg)<br>Video with timeline and volume |
+| ![Folder bar at the left edge](docs/folders.jpg)<br>Folder bar | ![Video with subtitles, timeline and volume slider](docs/video.jpg)<br>Video with subtitles, timeline and volume |
 | ![File name with details](docs/details.jpg)<br>File details | ![Settings window](docs/settings.jpg)<br>Settings |
 
 <sub>The screenshots use the "Accent" background. Sample photos by Aniket Deole, Paul Carmona, Nick Cooper and others, from [Unsplash](https://unsplash.com) and [Pexels](https://www.pexels.com).</sub>
 <!-- /screenshots -->
+
+## Features
+
+- Photos and videos in one window: browse a folder with the mouse wheel, close with a middle click
+- No visible controls until you need them: gallery at the bottom, folder bar at the side, file details at the top
+- HDR pictures (`.jxr`) in real HDR
+- Surround sound (Dolby Digital, Dolby Digital Plus, TrueHD, DTS), also on stereo speakers and headphones
+- Subtitles inside video files, with the fonts embedded in `.mkv` files
+- Rules for preferred audio and subtitle tracks, for example always Japanese audio with English subtitles
+- Freely assignable keys, mouse buttons and wheel combinations
+- Updates from GitHub with one click, never on their own
 
 ## Getting started
 
@@ -30,7 +41,7 @@ Flick is not code-signed, so Windows may show a "Windows protected your PC" warn
 |--|--|
 | Mouse wheel | next / previous file, the gallery fades in while you scroll |
 | Middle click (outside the gallery) | close |
-| Right-click | menu: open with, copy file, copy image, show in Explorer, delete, sorting, repeat, mute, full screen, settings |
+| Right-click | menu: open with, copy file, copy image, show in Explorer, delete, audio track, subtitles, sorting, repeat, mute, full screen, settings |
 | Click a gallery thumbnail | jump to that file |
 | Drag the gallery with the left button | flick through it with momentum; the faster the swipe and the larger the folder, the further it goes |
 | Middle click on the gallery | auto-scroll: move the mouse left or right to set speed and direction, click again to stop |
@@ -40,7 +51,7 @@ Flick is not code-signed, so Windows may show a "Windows protected your PC" warn
 | Ctrl + mouse wheel | smooth zoom at the mouse position |
 | Shift + mouse wheel | volume |
 | Alt + mouse wheel (video) | seek: up jumps forward, down jumps back, 2 seconds per notch |
-| Mouse wheel near the timeline (video) | seek instead of changing the file |
+| Mouse over the timeline (video) | shows the time at that position; click or drag to seek, or use the wheel, which then seeks instead of changing the file |
 | Shift + middle click | mute / unmute |
 | Volume slider at the bottom right (video) | drag, click or use the wheel over it; click the speaker to mute |
 | Move the mouse to the top right corner | shows minimize, maximize and close |
@@ -54,7 +65,7 @@ Keyboard: left/right arrow or `A`/`D` to browse, Home/End to jump to the first o
 
 Keys, mouse buttons and wheel combinations can be changed: right-click, "Settings …", then "Customize …". Click a field and press the new input, or right-click a field to clear it. Each input can only be used once.
 
-The settings (right-click, "Settings …") also hold the background, the gallery, the side of the folder bar (left, right, off), the seek step (1 to 60 seconds), whether to ask before deleting, the language and whether the file name shows briefly at the top when a file opens.
+The settings (right-click, "Settings …") also hold the background, the gallery, the side of the folder bar (left, right, off), the seek step (1 to 60 seconds), whether to ask before deleting, the language, preferred audio and subtitle tracks, whether the file name shows briefly at the top when a file opens, and "Check for updates".
 
 "Copy file" works like Ctrl+C in Explorer. "Copy image" puts the picture itself on the clipboard at full resolution, ready to paste into Paint or a chat. If you edit the current file in another program, Flick reloads it when you come back.
 
@@ -72,6 +83,27 @@ Flick follows the Windows display language: German on German systems, English ev
 
 Click "Check for updates" at the bottom of the settings. If there is a newer release on GitHub, Flick asks first, then downloads it, checks it, replaces its own files and restarts with the same file. It never looks for updates by itself, and it makes no other network connections.
 
+## Audio and subtitles
+
+Sound that Windows often cannot play is decoded by Flick itself: Dolby Digital, Dolby Digital Plus, Dolby TrueHD and DTS, plus every track with more than two channels. Surround sound is mixed to whatever your output has, so it is also audible on stereo speakers and headphones.
+
+Subtitles inside video files (ASS/SSA, SRT, WebVTT, Blu-ray and DVD) are shown over the picture, using the fonts embedded in the `.mkv` file. They appear on their own if the file marks them as default. Pick another subtitle or audio track from the right-click menu.
+
+### Preferred tracks
+
+Flick can pick the tracks by itself. Fill in "Preferred audio" and "Preferred subtitles" in the settings:
+
+| Field | Example | Picks |
+|--|--|--|
+| Preferred audio | `jpn; Japanese` | the Japanese track |
+| Preferred subtitles | `SDH eng; eng` | English subtitles for the hard of hearing, otherwise any English ones |
+
+- Separate terms with a semicolon. The first one that matches a track wins.
+- A term can be a language code (`en` and `eng` mean the same), a language name or whole words from the track title. All words of a term have to match. Upper and lower case and brackets do not matter.
+- Tracks that are forced or only cover signs and songs are used last, unless the term asks for them.
+- If nothing matches, Flick behaves as if the field were empty.
+- "Subtitles > Off" in the right-click menu keeps subtitles off until you pick one again or edit the field.
+
 ## Sorting
 
 The default is date taken, newest first. The date is read from the files themselves (EXIF, MP4/MOV); if there is none, the date modified is used. You can also sort by date modified, name, size, type or "Same as Explorer". All except the last can be ascending or descending.
@@ -83,12 +115,6 @@ Acrylic, Transparent, Black or Accent. "Accent" is a solid dark background with 
 ## Formats
 
 Flick uses the decoders built into Windows. JPEG, PNG, GIF (animated), BMP, TIFF, ICO, H.264, WMV and others always work. HEIC, HEVC, AV1, WebP, AVIF, JPEG XL and camera RAW need the matching extension from the Microsoft Store; many of them are preinstalled. Animated WebP only shows the first frame.
-
-Sound that Windows often cannot play is decoded by Flick itself: Dolby Digital, Dolby Digital Plus, Dolby TrueHD and DTS, plus every track with more than two channels. Surround sound is mixed to whatever your output has, so it is also audible on stereo speakers and headphones.
-
-Subtitles inside video files (ASS/SSA, SRT, WebVTT, Blu-ray and DVD) are shown over the picture, using the fonts embedded in the `.mkv` file. They appear on their own if the file marks them as default. Pick another subtitle or audio track from the right-click menu.
-
-To have Flick pick tracks by itself, fill in "Preferred audio" and "Preferred subtitles" in the settings. Separate terms with a semicolon; the first one that matches a track wins, for example `jpn; Japanese` for audio and `SDH eng; eng` for subtitles. A term can be a language code (`en` and `eng` mean the same), a language name or whole words from the track title, and all words of a term have to match. Upper and lower case and brackets do not matter. Tracks that are forced or only cover signs and songs are used last, unless the term asks for them. If nothing matches, Flick behaves as if the field were empty. "Subtitles > Off" in the right-click menu keeps subtitles off until you pick one again or edit the field.
 
 HDR pictures in JPEG XR format (`.jxr`, for example HDR screenshots taken by Windows) are shown in real HDR when HDR is switched on for the monitor. On SDR monitors, in the gallery and with "Copy image" they are converted so that highlights keep their detail.
 
