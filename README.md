@@ -40,6 +40,7 @@ Flick is not code-signed, so Windows may show a "Windows protected your PC" warn
 | Ctrl + mouse wheel | smooth zoom at the mouse position |
 | Shift + mouse wheel | volume |
 | Alt + mouse wheel (video) | seek: up jumps forward, down jumps back, 2 seconds per notch |
+| Mouse wheel near the timeline (video) | seek instead of changing the file |
 | Shift + middle click | mute / unmute |
 | Volume slider at the bottom right (video) | drag, click or use the wheel over it; click the speaker to mute |
 | Move the mouse to the top right corner | shows minimize, maximize and close |
@@ -79,6 +80,10 @@ Acrylic, Transparent, Black or Accent. "Accent" is a solid dark background with 
 
 Flick uses the decoders built into Windows. JPEG, PNG, GIF (animated), BMP, TIFF, ICO, H.264, WMV and others always work. HEIC, HEVC, AV1, WebP, AVIF, JPEG XL and camera RAW need the matching extension from the Microsoft Store; many of them are preinstalled. Animated WebP only shows the first frame.
 
+Sound that Windows often cannot play is decoded by Flick itself: Dolby Digital, Dolby Digital Plus, Dolby TrueHD and DTS, plus every track with more than two channels. Surround sound is mixed to whatever your output has, so it is also audible on stereo speakers and headphones.
+
+Subtitles inside video files (ASS/SSA, SRT, WebVTT, Blu-ray and DVD) are shown over the picture, using the fonts embedded in the `.mkv` file. They appear on their own if the file marks them as default. Pick another subtitle or audio track from the right-click menu.
+
 HDR pictures in JPEG XR format (`.jxr`, for example HDR screenshots taken by Windows) are shown in real HDR when HDR is switched on for the monitor. On SDR monitors, in the gallery and with "Copy image" they are converted so that highlights keep their detail.
 
 ## Why it is fast
@@ -93,9 +98,10 @@ HDR pictures in JPEG XR format (`.jxr`, for example HDR screenshots taken by Win
 ## Building from source
 
     rustup target add x86_64-pc-windows-gnu
+    native/build.sh
     cargo build --release --target x86_64-pc-windows-gnu
 
-On Windows, `cargo build --release` is enough. The release zip is `flick.exe` plus this readme and `scripts/Setup.cmd`. `tools/backdrop-test` is a separate helper that measures the window backgrounds on a real Windows machine. To measure timings, set the environment variable `FLICK_LOG` to a file path.
+`native/build.sh` downloads and builds small static versions of FFmpeg and libass; it needs mingw-w64, nasm, cmake, ninja and pkg-config. The release zip is `flick.exe` plus this readme and `scripts/Setup.cmd`. `tools/backdrop-test` is a separate helper that measures the window backgrounds on a real Windows machine. To measure timings, set the environment variable `FLICK_LOG` to a file path.
 
 ## License
 

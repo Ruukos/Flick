@@ -18,6 +18,7 @@ mod shell;
 mod strip;
 mod thumbs;
 mod trash;
+mod tracks;
 mod video;
 
 use backdrop::{Backdrop, BACKDROPS};
@@ -163,6 +164,11 @@ enum Drag {
     Button(usize),
 }
 
+struct SubBitmap {
+    bmp: ID2D1Bitmap1,
+    img: std::sync::Arc<tracks::Image>,
+}
+
 struct App {
     hwnd: HWND,
     cache: &'static Cache,
@@ -181,6 +187,10 @@ struct App {
     /// Schon geloescht, koennte aber noch in einer vorher gelesenen Liste stehen.
     gone: Vec<PathBuf>,
     video: Option<Video>,
+    /// Eigene Tonspuren und Untertitel zum laufenden Video.
+    tracks: Option<tracks::Tracks>,
+    subs: tracks::Subs,
+    sub: Option<SubBitmap>,
     vsurf: Option<VideoSurface>,
     /// So oft ging die Grafikverbindung fuer Videos schon verloren.
     video_lost: u32,
@@ -208,6 +218,8 @@ struct App {
     seek: Option<Seek>,
     /// Sekunden je Tastendruck oder Raste.
     seek_step: u32,
+    /// Letzter Schritt mit dem Mausrad auf der Zeitleiste.
+    wheel_seek: Option<Instant>,
     last_step: Instant,
     /// Zeitleiste zusammen mit der Meldung zeigen, solange gespult wird.
     timeline: bool,
@@ -412,6 +424,17 @@ fn text_format(dwrite: &IDWriteFactory, dpi: f32) -> Result<IDWriteTextFormat> {
     }
 }
 
+fn sub_bitmap(d: &ID2D1DeviceContext, i: &tracks::Image) -> Result<ID2D1Bitmap1> {
+    let p = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        ..Default::default()
+    };
+    let size = D2D_SIZE_U { width: i.rect.2 as u32, height: i.rect.3 as u32 };
+    unsafe { d.CreateBitmap(size, Some(i.px.as_ptr() as _), i.rect.2 as u32 * 4, &p) }
+}
+
 impl App {
     // ---------- Navigation ----------
 
@@ -521,6 +544,7 @@ impl App {
             if here && self.kind == Kind::Video {
                 // Die Wiedergabe haelt die Datei offen. Das letzte Bild bleibt solange stehen.
                 self.video = None;
+        self.tracks = None;
                 self.open_video_at = None;
                 self.seek = None;
                 self.dirty = true;
@@ -602,6 +626,7 @@ impl App {
         self.last_nav = Some(now);
         self.nav_logged = false;
         self.video = None;
+        self.tracks = None;
         self.seek = None;
         self.vsurf = None;
         self.failed = false;
@@ -696,6 +721,7 @@ impl App {
 
     fn video_failed(&mut self) {
         self.video = None;
+        self.tracks = None;
         self.seek = None;
         self.vsurf = None;
         self.failed = true;
@@ -722,6 +748,11 @@ impl App {
                 }
             }
             v.ready = v.size.0 > 0;
+            if v.ready && self.tracks.is_none() {
+                let silent = unsafe { !v.engine.HasAudio().as_bool() };
+                let gain = if self.muted { 0.0 } else { (self.volume as f64 / 100.0).powi(2) };
+                self.tracks = Some(tracks::Tracks::open(&self.path, silent, self.subs, gain));
+            }
             log(|| format!("Video bereit {:?}", v.size));
         } else if ev == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE.0 {
             v.size = v.native_size();
@@ -871,6 +902,55 @@ impl App {
                 self.dirty = true;
             }
         }
+    }
+
+    /// Gibt Ton und Untertiteln die Zeit vor und holt fertige Untertitel ab.
+    fn update_tracks(&mut self) {
+        let Some(v) = &self.video else {
+            self.tracks = None;
+            self.sub = None;
+            return;
+        };
+        let Some(t) = &mut self.tracks else { return };
+        unsafe {
+            match &self.seek {
+                Some(s) => t.feed(s.to, false),
+                None => t.feed(v.engine.GetCurrentTime(), !v.engine.IsPaused().as_bool() && !v.engine.IsEnded().as_bool()),
+            }
+        }
+        let own = t.own_changed();
+        if let Some(i) = t.image() {
+            self.sub = i.and_then(|img| {
+                let bmp = sub_bitmap(&self.gfx.d2d, &img).map_err(|e| log(|| format!("Untertitelbild: {e}"))).ok()?;
+                Some(SubBitmap { bmp, img })
+            });
+            self.dirty = true;
+        }
+        if own {
+            self.apply_audio();
+        }
+        if let Some((w, h, _, true)) = self.content() {
+            // Bei starkem Zoom reicht die Groesse des Fensters, sonst wuerden die Bilder riesig.
+            let s = self.fit(w, h, true) * self.aim.0.min(2.0);
+            if let Some(t) = &self.tracks {
+                t.set_size((w * s).round() as u32, (h * s).round() as u32);
+            }
+        }
+    }
+
+    fn draw_sub(&self, d: &ID2D1DeviceContext, x: f32, y: f32, dw: f32, dh: f32) {
+        let Some(s) = &self.sub else { return };
+        let (l, t, w, h) = s.img.rect;
+        let (cw, ch) = s.img.canvas;
+        let kx = dw / cw as f32;
+        // Bei beschnittenen Filmen passt die Hoehe der Vorlage nicht zum Video: gleichmaessig skalieren, mittig legen.
+        let ky = if s.img.bitmap { kx } else { dh / ch as f32 };
+        let top = y - ch as f32 * ky / 2.0;
+        let bottom = (top + (t + h) as f32 * ky).min(self.size.1);
+        let left = x - dw / 2.0 + l as f32 * kx;
+        let r = D2D_RECT_F { left, top: bottom - h as f32 * ky, right: left + w as f32 * kx, bottom };
+        let mode = if s.img.bitmap { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC } else { D2D1_INTERPOLATION_MODE_LINEAR };
+        unsafe { d.DrawBitmap(&s.bmp, Some(&r), self.opacity, mode, None, None) };
     }
 
     fn update_anim(&mut self) {
@@ -1042,6 +1122,9 @@ impl App {
                     d.DrawBitmap(&bmp, Some(&r), o, mode, None, None);
                 }
                 d.SetTransform(&Matrix3x2::identity());
+                if self.vsurf.is_some() {
+                    self.draw_sub(&d, x, y, dw, dh);
+                }
             } else {
                 self.blank = true;
             }
@@ -1266,6 +1349,53 @@ impl App {
         };
         line(r, rgba(0.6, 0.6, 0.6, 0.55));
         line(l + (r - l) * f, rgba(1.0, 1.0, 1.0, 0.95));
+        // Beim Spulen mit dem Rad steht die Zeit ueber dem Balkenende, sonst an der Maus.
+        let turning = self.wheel_seek.is_some_and(|t| t.elapsed() < WHEEL_SEEK_HOLD);
+        let at = if self.drag != Drag::Seek && turning {
+            l + (r - l) * f
+        } else if self.drag == Drag::Seek || self.on_bar(self.mouse.0, self.mouse.1) {
+            (self.mouse.0 as f32).clamp(l, r)
+        } else {
+            return;
+        };
+        let t = clock(dur * ((at - l) / (r - l)) as f64);
+        let _ = self.bubble(d, &format!("{t} / {}", clock(dur)), at, y - 27.0 * self.dpi);
+    }
+
+    /// Kleines Schild mit der Mitte bei x, y. Bleibt immer ganz im Fenster.
+    unsafe fn bubble(&self, d: &ID2D1DeviceContext, text: &str, x: f32, y: f32) -> Result<()> {
+        let k = self.dpi;
+        let u: Vec<u16> = text.encode_utf16().collect();
+        let l = self.gfx.dwrite.CreateTextLayout(&u, &self.gfx.text, 400.0 * k, 40.0 * k)?;
+        let mut m = DWRITE_TEXT_METRICS::default();
+        l.GetMetrics(&mut m)?;
+        let (pw, ph) = (m.width / 2.0 + 10.0 * k, m.height / 2.0 + 4.0 * k);
+        let x = x.min(self.size.0 - pw - 6.0 * k).max(pw + 6.0 * k);
+        let rect = D2D_RECT_F { left: x - pw, top: y - ph, right: x + pw, bottom: y + ph };
+        let b = &self.gfx.brush;
+        b.SetColor(&rgba(0.08, 0.08, 0.08, 0.85));
+        d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: 7.0 * k, radiusY: 7.0 * k }, b);
+        b.SetColor(&rgba(1.0, 1.0, 1.0, 1.0));
+        d.DrawTextLayout(Vector2 { x: x - 200.0 * k, y: y - 20.0 * k }, &l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        Ok(())
+    }
+
+    /// Wo ein Klick die Zeitleiste trifft.
+    fn on_bar(&self, x: i32, y: i32) -> bool {
+        let (l, r, cy) = self.bar_rect();
+        let k = self.dpi;
+        self.bar && (y as f32 - cy).abs() <= 16.0 * k && (l - 12.0 * k..=r + 12.0 * k).contains(&(x as f32))
+    }
+
+    /// Wo das Mausrad spult statt die Datei zu wechseln. Bewusst viel hoeher als die Zeitleiste selbst, und nach dem
+    /// ersten Schritt gilt der ganze untere Bereich, damit ein Verrutschen nicht die Datei wechselt.
+    fn wheel_seeks(&self, y: i32) -> bool {
+        let up = self.size.1 - y as f32;
+        let held = self.wheel_seek.is_some_and(|t| t.elapsed() < WHEEL_SEEK_HOLD);
+        // Wer gerade durch Dateien blaettert, soll nicht an einem Video haengenbleiben.
+        let browsing = self.last_nav.is_some_and(|t| t.elapsed() < Duration::from_millis(600));
+        self.bar && !browsing && keys::mods() == 0 && self.panel.is_none()
+            && (up <= WHEEL_SEEK_ZONE * self.dpi || held && up <= self.strip_h() + 40.0 * self.dpi)
     }
 
     /// Linkes und rechtes Ende sowie Mitte der Zeitleiste.
@@ -1792,9 +1922,13 @@ impl App {
 
     fn apply_audio(&self) {
         if let Some(v) = &self.video {
+            let own = self.tracks.as_ref().is_some_and(|t| t.own);
             unsafe {
-                let _ = v.engine.SetVolume(self.gain());
-                let _ = v.engine.SetMuted(self.muted);
+                let _ = v.engine.SetVolume(if own { 0.0 } else { self.gain() });
+                let _ = v.engine.SetMuted(self.muted || own);
+            }
+            if let Some(t) = &self.tracks {
+                t.set_gain(self.gain());
             }
         }
     }
@@ -1870,10 +2004,13 @@ impl App {
             self.bar = on;
             self.dirty = true;
         }
+        // Die Zeit an der Maus laeuft mit.
+        self.dirty |= on && self.mouse.1 as f32 > self.size.1 - WHEEL_SEEK_ZONE * self.dpi;
     }
 
     fn wheel(&mut self, delta: i32, x: i32, y: i32) {
-        if self.rail.strip.hover && self.panel.is_none() && keys::mods() == 0 {
+        let seeks = !self.over_volume(x, y) && self.wheel_seeks(y);
+        if self.rail.strip.hover && !seeks && self.panel.is_none() && keys::mods() == 0 {
             self.wheel = if self.wheel.signum() == delta.signum() { self.wheel + delta } else { delta };
             let n = self.wheel / 120;
             self.wheel -= n * 120;
@@ -1884,7 +2021,7 @@ impl App {
         }
         // Der Zoom folgt auch Teilschritten direkt, alles andere braucht ganze Rasten.
         let input = keys::mods() | keys::WHEEL;
-        if self.panel.is_none() && !self.over_volume(x, y) && self.keys.find(input) == Some(Action::WheelZoom) {
+        if self.panel.is_none() && !seeks && !self.over_volume(x, y) && self.keys.find(input) == Some(Action::WheelZoom) {
             self.wheel = 0;
             return self.zoom_at(1.25f32.powf(delta as f32 / 120.0), x as f32, y as f32);
         }
@@ -1900,6 +2037,13 @@ impl App {
         self.wheel -= n * 120;
         if self.panel.is_some() {
             return self.panel_input(input);
+        }
+        if seeks {
+            self.wheel_seek = Some(Instant::now());
+            self.seek_by(n);
+            // Die Zeit steht schon an der Zeitleiste.
+            self.toast = None;
+            return;
         }
         let action = if self.over_volume(x, y) { Some(Action::WheelVolume) } else { self.keys.find(input) };
         match action {
@@ -2051,6 +2195,22 @@ impl App {
                 return;
             }
             CMD_REVEAL => shell::reveal(&self.path),
+            c if (CMD_AUDIO..CMD_SUBS + 100).contains(&c) => {
+                let Some(t) = &self.tracks else { return };
+                match c {
+                    CMD_SUBS => {
+                        t.choose_sub(-1);
+                        self.subs = tracks::Subs::Off;
+                    }
+                    c if c > CMD_SUBS => {
+                        t.choose_sub((c - CMD_SUBS - 1) as i32);
+                        self.subs = tracks::Subs::On;
+                    }
+                    _ => t.choose_audio((c - CMD_AUDIO) as i32),
+                }
+                self.save();
+                return;
+            }
             CMD_FULL => post(self.hwnd, WM_FULLSCREEN),
             CMD_CLOSE => close(self.hwnd),
             c if (CMD_SORT..CMD_SORT + SORTS.len()).contains(&c) => {
@@ -2085,6 +2245,7 @@ impl App {
         self.video_lost += 1;
         let playing = self.video.is_some();
         self.video = None;
+        self.tracks = None;
         self.vsurf = None;
         self.gfx.video = None;
         if playing && self.video_lost <= 3 {
@@ -2123,6 +2284,7 @@ impl App {
         set(w!("Volume"), self.volume);
         set(w!("Muted"), self.muted as u32);
         set(w!("Repeat"), self.repeat as u32);
+        set(w!("Subtitles"), self.subs as u32);
         set(w!("ShowName"), self.title.on as u32);
         set(w!("FolderBar"), self.rail.side as u32);
         set(w!("SeekStep"), self.seek_step);
@@ -2229,7 +2391,7 @@ impl App {
             // schon erledigt
         } else if self.volume_down(x, y) {
             // schon erledigt
-        } else if self.kind == Kind::Video && self.bar && (y as f32 - self.bar_rect().2).abs() < 11.0 * self.dpi {
+        } else if self.kind == Kind::Video && self.bar && self.on_bar(x, y) {
             self.drag = Drag::Seek;
             self.seek_to(x);
         } else if self.auto.is_some() {
@@ -2311,6 +2473,7 @@ impl App {
             self.seek_done();
         }
         self.update_video();
+        self.update_tracks();
         self.update_anim();
         if self.step_fade() {
             need(Duration::ZERO);
@@ -2358,7 +2521,7 @@ impl App {
             }
         }
         // Ruht die Maus auf Zeitleiste oder Regler, bleiben beide stehen.
-        let on_controls = self.bar && self.mouse.1 as f32 > self.size.1 - 28.0 * self.dpi;
+        let on_controls = self.bar && self.mouse.1 as f32 > self.size.1 - WHEEL_SEEK_ZONE * self.dpi;
         let on_button = self.button_at(self.mouse.0, self.mouse.1).is_some();
         if !self.modal && !self.cursor_hidden && self.drag == Drag::None && self.auto.is_none() && !on_controls && !on_button && !self.rail.strip.hover && !self.title.hover && self.panel.is_none() {
             let left = CURSOR_HIDE.saturating_sub(self.mouse_at.elapsed());
@@ -2405,10 +2568,16 @@ const CMD_STEP: usize = 50;
 const CMD_SORT: usize = 100;
 const CMD_BACK: usize = 200;
 const CMD_STRIP: usize = 300;
-const CMD_OPEN: usize = 400;
+const CMD_AUDIO: usize = 400;
+const CMD_SUBS: usize = 500;
+const CMD_OPEN: usize = 1000;
 
 /// Waehlbare Spulschritte in Sekunden.
 const STEPS: [u32; 8] = [1, 2, 3, 5, 10, 15, 30, 60];
+/// So hoch ueber dem unteren Rand spult das Mausrad bei Videos.
+const WHEEL_SEEK_ZONE: f32 = 56.0;
+/// So lange nach einem Schritt gehoert das Mausrad weiter der Zeitleiste.
+const WHEEL_SEEK_HOLD: Duration = Duration::from_millis(1500);
 /// Bei gehaltener Taste hoechstens so oft weiterspringen.
 const SEEK_REPEAT: Duration = Duration::from_millis(120);
 
@@ -2517,6 +2686,12 @@ fn animations() -> bool {
     on.as_bool()
 }
 
+/// Das Symbol aus der exe in einer der Groessen, die Windows gerade benutzt.
+unsafe fn icon(inst: HINSTANCE, size: SYSTEM_METRICS_INDEX) -> HICON {
+    let n = GetSystemMetrics(size);
+    LoadImageW(Some(inst), PCWSTR(1 as *const u16), IMAGE_ICON, n, n, LR_SHARED).map(|h| HICON(h.0)).unwrap_or_default()
+}
+
 fn close(hwnd: HWND) {
     post(hwnd, WM_CLOSE);
 }
@@ -2575,6 +2750,29 @@ unsafe fn show_menu(hwnd: HWND, p: *mut App) -> Result<()> {
             add(menu, CMD_REVEAL, tr("Im Explorer anzeigen"), false)?;
             add(menu, CMD_DELETE, &key(tr("Löschen"), Action::Delete), false)?;
             line(menu)?;
+        }
+        if let Some(t) = &a.tracks {
+            let all = t.streams();
+            let (audio, text) = t.chosen();
+            // Ohne eigene Wahl spielt Windows die Standardspur.
+            let auto = all.iter().find(|s| s.audio && s.default).or(all.iter().find(|s| s.audio)).map_or(-1, |s| s.index);
+            let audio = if audio < 0 { auto } else { audio };
+            let short = |s: &&tracks::Stream| s.index < 99;
+            if all.iter().filter(|s| s.audio).count() > 1 {
+                let m = CreatePopupMenu()?;
+                for (n, s) in all.iter().filter(|s| s.audio).filter(short).enumerate() {
+                    add(m, CMD_AUDIO + s.index as usize, &s.label(n + 1), s.index == audio)?;
+                }
+                sub(menu, m, tr("Tonspur"))?;
+            }
+            if all.iter().any(|s| !s.audio) {
+                let m = CreatePopupMenu()?;
+                add(m, CMD_SUBS, tr("Aus"), text < 0)?;
+                for (n, s) in all.iter().filter(|s| !s.audio).filter(short).enumerate() {
+                    add(m, CMD_SUBS + 1 + s.index as usize, &s.label(n + 1), s.index == text)?;
+                }
+                sub(menu, m, tr("Untertitel"))?;
+            }
         }
         sub(menu, sort, tr("Sortieren nach"))?;
         add(menu, CMD_REPEAT, &key(tr("Wiederholung"), Action::Repeat), a.repeat)?;
@@ -2871,6 +3069,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             log(|| "Ende".into());
             app.save();
             app.video = None;
+            app.tracks = None;
             let _ = ShowWindow(hwnd, SW_HIDE);
             clip::finish();
             ExitProcess(0);
@@ -2989,7 +3188,8 @@ fn run() -> Result<()> {
             lpfnWndProc: Some(wndproc),
             hInstance: inst,
             lpszClassName: w!("FlickViewer"),
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: icon(inst, SM_CXICON),
+            hIconSm: icon(inst, SM_CXSMICON),
             ..Default::default()
         };
         RegisterClassExW(&wc);
@@ -3032,6 +3232,13 @@ fn run() -> Result<()> {
             ask_delete: shell::get_setting(w!("AskDelete"), 1) != 0,
             gone: vec![],
             video: None,
+            tracks: None,
+            subs: match shell::get_setting(w!("Subtitles"), 0) {
+                1 => tracks::Subs::Off,
+                2 => tracks::Subs::On,
+                _ => tracks::Subs::Auto,
+            },
+            sub: None,
             vsurf: None,
             video_lost: 0,
             gen: 0,
@@ -3054,6 +3261,7 @@ fn run() -> Result<()> {
             seek: None,
             seek_step: shell::get_setting(w!("SeekStep"), 2).clamp(1, 60),
             last_step: Instant::now(),
+            wheel_seek: None,
             timeline: false,
             volume: shell::get_setting(w!("Volume"), 100).min(100),
             muted: shell::get_setting(w!("Muted"), 0) != 0,
