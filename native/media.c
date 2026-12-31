@@ -423,3 +423,16 @@ void fm_close(Media *m) {
     DeleteCriticalSection(&m->lock);
     av_free(m);
 }
+
+// Entpackt einen Eintrag aus einem Zip (reines Deflate). 0 nur, wenn Laenge und Pruefsumme stimmen.
+#include <zlib.h>
+int fm_inflate(const uint8_t *in, unsigned n, uint8_t *out, unsigned size, unsigned crc) {
+    z_stream z = {0};
+    if (inflateInit2(&z, -15) != Z_OK) return -1;
+    z.next_in = (Bytef *)in; z.avail_in = n;
+    z.next_out = out; z.avail_out = size;
+    int r = inflate(&z, Z_FINISH);
+    unsigned long got = z.total_out;
+    inflateEnd(&z);
+    return r == Z_STREAM_END && got == size && crc32(0, out, size) == crc ? 0 : -1;
+}

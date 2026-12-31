@@ -19,6 +19,7 @@ mod strip;
 mod thumbs;
 mod trash;
 mod tracks;
+mod update;
 mod video;
 
 use backdrop::{Backdrop, BACKDROPS};
@@ -72,6 +73,7 @@ pub const WM_FOLDERS: u32 = WM_APP + 9;
 pub const WM_INFO: u32 = WM_APP + 10;
 /// Loeschen ist fertig oder abgebrochen.
 pub const WM_DELETED: u32 = WM_APP + 11;
+pub const WM_UPDATE: u32 = WM_APP + 12;
 /// Haelt Video und Animationen am Laufen, waehrend Windows das Fenster verschiebt oder ein Menue zeigt.
 const TICK: usize = 1;
 /// Beendet auch dann, wenn beim Ausblenden nicht mehr gezeichnet wird (z. B. minimiert).
@@ -191,6 +193,10 @@ struct App {
     tracks: Option<tracks::Tracks>,
     subs: tracks::Subs,
     sub: Option<SubBitmap>,
+    /// Stand eines laufenden Updates.
+    updating: Option<String>,
+    /// Die Suche hat nichts Neueres gefunden.
+    updated: bool,
     vsurf: Option<VideoSurface>,
     /// So oft ging die Grafikverbindung fuer Videos schon verloren.
     video_lost: u32,
@@ -535,6 +541,27 @@ impl App {
         }
         self.deleting = Some(self.path.clone());
         trash::ask(self.hwnd.0 as usize, self.path.clone(), self.ask_delete);
+    }
+
+    fn update_step(&mut self, s: update::Step) {
+        self.dirty = true;
+        self.updating = match s {
+            update::Step::Loading(p) => Some(format!("{p} %")),
+            update::Step::Current => {
+                self.updated = true;
+                None
+            }
+            update::Step::Cancelled | update::Step::Failed => None,
+            update::Step::Installed => {
+                self.save();
+                let exe = std::env::current_exe().unwrap_or_default();
+                if let Err(e) = std::process::Command::new(exe).arg(&self.path).spawn() {
+                    log(|| format!("Neustart: {e}"));
+                }
+                close(self.hwnd);
+                None
+            }
+        };
     }
 
     fn deleted(&mut self, d: trash::Done) {
@@ -2190,6 +2217,15 @@ impl App {
             c if (CMD_STEP..CMD_STEP + STEPS.len()).contains(&c) => {
                 self.seek_step = STEPS[c - CMD_STEP];
             }
+            CMD_UPDATE => {
+                if self.updating.is_none() {
+                    self.updating = Some(tr("Suche …").into());
+                    self.updated = false;
+                    update::start(self.hwnd.0 as usize);
+                    self.dirty = true;
+                }
+                return;
+            }
             CMD_DELETE => {
                 self.delete();
                 return;
@@ -2560,6 +2596,7 @@ const CMD_COPY_IMAGE: usize = 10;
 const CMD_OPEN_OTHER: usize = 11;
 const CMD_SETTINGS: usize = 12;
 const CMD_DELETE: usize = 13;
+const CMD_UPDATE: usize = 14;
 const CMD_FOLDERS: usize = 20;
 const CMD_NAME: usize = 30;
 const CMD_ASK: usize = 40;
@@ -3006,6 +3043,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         WM_COPIED => app.toast(if w.0 != 0 { tr("Bild kopiert").into() } else { tr("Kopieren fehlgeschlagen").into() }),
         WM_ACTIVATEAPP => app.check_file(w.0 != 0),
         WM_THUMB => app.dirty |= app.strip.alpha > 0.0 || app.rail.strip.alpha > 0.0,
+        WM_UPDATE => app.update_step(*Box::from_raw(l.0 as *mut update::Step)),
         WM_DELETED => app.deleted(*Box::from_raw(l.0 as *mut trash::Done)),
         WM_INFO => app.info_found(*Box::from_raw(l.0 as *mut info::Info)),
         WM_FOLDERS => app.rail_found(*Box::from_raw(l.0 as *mut folders::Found)),
@@ -3239,6 +3277,8 @@ fn run() -> Result<()> {
                 _ => tracks::Subs::Auto,
             },
             sub: None,
+            updating: None,
+            updated: false,
             vsurf: None,
             video_lost: 0,
             gen: 0,
@@ -3400,6 +3440,7 @@ fn main() {
         crash::write(&i.to_string());
     }));
     crash::install();
+    update::clean();
     let r = run();
     clip::finish();
     if let Err(e) = r {

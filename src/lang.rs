@@ -86,6 +86,18 @@ const TABLE: &[(&str, &str)] = &[
     ("Transparent", "Transparent"),
     ("Schwarz", "Black"),
     ("Akzent", "Accent"),
+    ("Nach Update suchen", "Check for updates"),
+    ("Suche …", "Checking …"),
+    ("Ist aktuell", "Up to date"),
+    ("GitHub ist nicht erreichbar.", "GitHub cannot be reached."),
+    ("Das neueste Release enthält kein passendes Zip.", "The latest release has no matching zip file."),
+    ("Der Download ist beschädigt.", "The download is damaged."),
+    ("Flick darf in seinem Ordner nichts ändern.", "Flick is not allowed to change files in its folder."),
+    ("Flick {} ist verfügbar", "Flick {} is available"),
+    ("Installiert ist {}. Flick lädt die neue Version von GitHub und startet danach mit derselben Datei neu.", "You have {}. Flick downloads the new version from GitHub and then restarts with the same file."),
+    ("Jetzt aktualisieren", "Update now"),
+    ("Update fehlgeschlagen", "Update failed"),
+    ("Seite auf GitHub öffnen", "Open the page on GitHub"),
     ("Tonspur", "Audio track"),
     ("Untertitel", "Subtitles"),
     ("Acryl stark", "Strong acrylic"),
@@ -237,7 +249,7 @@ mod tests {
             include_str!("folders.rs"),
             include_str!("info.rs"),
             include_str!("setup.rs"),
-            include_str!("trash.rs"),
+            include_str!("trash.rs"), include_str!("update.rs"), include_str!("tracks.rs"),
         ];
         let mut n = 0;
         for s in src {

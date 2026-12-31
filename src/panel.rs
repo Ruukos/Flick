@@ -9,7 +9,7 @@ const FOOT: f32 = 52.0;
 const H: f32 = HEAD + ROW * ACTIONS.len() as f32 + FOOT;
 /// Zeilen der Einstellungen. Die Auswahl teilt sich die Breite rechts vom Namen.
 const LINE: f32 = 44.0;
-const LINES: usize = 8;
+const LINES: usize = 9;
 const PICK_X: f32 = SLOT_X[0];
 const PICK_W: f32 = W - 24.0 - PICK_X;
 const SLOT_X: [f32; 2] = [196.0, 380.0];
@@ -98,6 +98,14 @@ impl App {
                     .to_vec(),
             },
             Line { label: tr("Tastenbelegung"), picks: vec![(tr("Anpassen …").into(), CMD_KEYS, false)] },
+            Line {
+                label: concat!("Flick ", env!("CARGO_PKG_VERSION")),
+                picks: vec![match &self.updating {
+                    Some(t) => (t.clone(), CMD_UPDATE, false),
+                    None if self.updated => (tr("Ist aktuell").into(), CMD_UPDATE, false),
+                    None => (tr("Nach Update suchen").into(), CMD_UPDATE, false),
+                }],
+            },
         ]
     }
 

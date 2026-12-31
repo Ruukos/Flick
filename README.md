@@ -68,6 +68,10 @@ The window briefly fades in and out when opening and closing, and zooming glides
 
 Flick follows the Windows display language: German on German systems, English everywhere else. You can also pick German or English yourself in the settings under "Language"; the change applies at once.
 
+## Updates
+
+Click "Check for updates" at the bottom of the settings. If there is a newer release on GitHub, Flick asks first, then downloads it, checks it, replaces its own files and restarts with the same file. It never looks for updates by itself, and it makes no other network connections.
+
 ## Sorting
 
 The default is date taken, newest first. The date is read from the files themselves (EXIF, MP4/MOV); if there is none, the date modified is used. You can also sort by date modified, name, size, type or "Same as Explorer". All except the last can be ascending or descending.
