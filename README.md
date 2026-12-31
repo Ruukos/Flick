@@ -2,6 +2,17 @@
 
 A minimal, fast photo and video viewer for Windows 10/11 (x64). One single file, `flick.exe`, with no installer and no dependencies.
 
+<!-- screenshots -->
+![A photo with the gallery at the bottom](docs/gallery.jpg)
+
+| | |
+|--|--|
+| ![Folder bar at the left edge](docs/folders.jpg)<br>Folder bar | ![Video with timeline and volume slider](docs/video.jpg)<br>Video with timeline and volume |
+| ![File name with details](docs/details.jpg)<br>File details | ![Settings window](docs/settings.jpg)<br>Settings |
+
+<sub>The screenshots use the "Accent" background. Sample photos by Aniket Deole, Paul Carmona, Nick Cooper and others, from [Unsplash](https://unsplash.com) and [Pexels](https://www.pexels.com).</sub>
+<!-- /screenshots -->
+
 ## Getting started
 
 Unzip the folder to a permanent location. Then either:
