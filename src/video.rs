@@ -40,6 +40,10 @@ pub struct Video {
     /// Erstes Bild liegt vor, ab jetzt darf uebertragen werden.
     pub ready: bool,
     pub size: (u32, u32),
+    /// Kennzahl fuer die gemerkte Stelle.
+    pub key: Option<u64>,
+    /// Hier soll es weitergehen. None, sobald das erste Bild von dort zu sehen ist.
+    pub resume: Option<f64>,
 }
 
 struct SendEngine(IMFMediaEngine);
@@ -58,7 +62,7 @@ impl Video {
             a.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
             let f: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_ALL)?;
             let engine = f.CreateInstance(0, &a)?;
-            let v = Video { engine, ready: false, size: (0, 0) };
+            let v = Video { engine, ready: false, size: (0, 0), key: None, resume: None };
             v.engine.SetVolume(vol)?;
             v.engine.SetMuted(muted)?;
             v.engine.SetLoop(repeat)?;

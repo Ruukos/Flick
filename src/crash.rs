@@ -129,13 +129,13 @@ unsafe fn stack(id: u32, out: &mut [usize]) -> usize {
     n
 }
 
-fn file(name: &str) -> Option<PathBuf> {
+pub fn file(name: &str) -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
     Some(PathBuf::from(base).join("Flick").join(name))
 }
 
 pub fn remove() {
-    for f in ["crash.txt", "log.txt"].into_iter().filter_map(file) {
+    for f in ["crash.txt", "log.txt", "places.txt"].into_iter().filter_map(file) {
         let _ = std::fs::remove_file(f);
     }
 }

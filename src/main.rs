@@ -14,6 +14,7 @@ mod info;
 mod keys;
 mod lang;
 mod panel;
+mod place;
 mod setup;
 mod shell;
 mod strip;
@@ -194,6 +195,8 @@ struct App {
     tracks: Option<tracks::Tracks>,
     subs: tracks::Subs,
     rules: tracks::Rules,
+    /// Videos dort fortsetzen, wo sie zuletzt verlassen wurden.
+    resume: bool,
     sub: Option<SubBitmap>,
     /// Stand eines laufenden Updates.
     updating: Option<String>,
@@ -556,6 +559,7 @@ impl App {
             update::Step::Cancelled | update::Step::Failed => None,
             update::Step::Installed => {
                 self.save();
+                self.keep_place();
                 let exe = std::env::current_exe().unwrap_or_default();
                 if let Err(e) = std::process::Command::new(exe).arg(&self.path).spawn() {
                     log(|| format!("Neustart: {e}"));
@@ -572,8 +576,9 @@ impl App {
             self.ask_delete &= !quiet;
             if here && self.kind == Kind::Video {
                 // Die Wiedergabe haelt die Datei offen. Das letzte Bild bleibt solange stehen.
+                self.keep_place();
                 self.video = None;
-        self.tracks = None;
+                self.tracks = None;
                 self.open_video_at = None;
                 self.seek = None;
                 self.dirty = true;
@@ -654,6 +659,7 @@ impl App {
         let fast = self.last_nav.is_some_and(|t| now - t < Duration::from_millis(250));
         self.last_nav = Some(now);
         self.nav_logged = false;
+        self.keep_place();
         self.video = None;
         self.tracks = None;
         self.seek = None;
@@ -740,12 +746,25 @@ impl App {
         match mgr.and_then(|mgr| Video::open(
             &mgr, self.hwnd, &self.path, self.gen, self.gain(), self.muted, self.repeat,
         )) {
-            Ok(v) => self.video = Some(v),
+            Ok(mut v) => {
+                // Immer bestimmen: Die Option laesst sich auch waehrend des Videos einschalten.
+                v.key = place::key(&self.path);
+                v.resume = v.key.filter(|_| self.resume).and_then(place::get);
+                self.video = Some(v);
+            }
             Err(e) => {
                 log(|| format!("Media Engine: {e}"));
                 self.video_failed();
             }
         }
+    }
+
+    /// Merkt sich die Stelle, bevor das Video verlassen wird.
+    fn keep_place(&self) {
+        let Some(v) = self.video.as_ref().filter(|v| self.resume && v.ready) else { return };
+        let Some(key) = v.key else { return };
+        let at = self.seek.as_ref().map_or_else(|| unsafe { v.engine.GetCurrentTime() }, |s| s.to);
+        place::set(key, at, v.duration());
     }
 
     fn video_failed(&mut self) {
@@ -783,6 +802,14 @@ impl App {
                 self.tracks = Some(tracks::Tracks::open(&self.path, silent, self.subs, self.rules.clone(), gain));
             }
             log(|| format!("Video bereit {:?}", v.size));
+            // Erst springen, dann das erste Bild zeigen.
+            if let Some(to) = v.resume.filter(|_| v.ready && self.seek.is_none() && self.vsurf.is_none()) {
+                if to < v.duration() {
+                    self.seek(to);
+                } else {
+                    v.resume = None;
+                }
+            }
         } else if ev == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE.0 {
             v.size = v.native_size();
             self.vsurf = None;
@@ -904,7 +931,8 @@ impl App {
 
     fn update_video(&mut self) {
         let Some(v) = &self.video else { return };
-        if !v.ready || !v.tick() {
+        // Vor dem Sprung an die gemerkte Stelle soll nicht kurz der Anfang zu sehen sein.
+        if !v.ready || v.resume.is_some() && self.seek.is_some() || !v.tick() {
             return;
         }
         // Zielgroesse: nur so viele Pixel, wie wirklich zu sehen sind.
@@ -923,6 +951,9 @@ impl App {
             let r = surf.s.update(v);
             log(|| format!("erstes Videobild {w}x{h}: {r:?}"));
             if r.is_ok() {
+                if let Some(to) = self.video.as_mut().and_then(|v| v.resume.take()) {
+                    self.toast(format!("{} {}", tr("Weiter bei"), clock(to)));
+                }
                 self.vsurf = Some(surf);
                 self.dirty = true;
             }
@@ -2213,6 +2244,7 @@ impl App {
                 self.title.on = c == CMD_NAME;
                 self.title.show();
             }
+            c if c == CMD_RESUME || c == CMD_RESUME + 1 => self.resume = c == CMD_RESUME + 1,
             c if c == CMD_ASK || c == CMD_ASK + 1 => self.ask_delete = c == CMD_ASK,
             c if (CMD_LANG..=CMD_LANG + lang::ENGLISH as usize).contains(&c) => {
                 lang::choose((c - CMD_LANG) as u32);
@@ -2285,6 +2317,7 @@ impl App {
         log(|| format!("Grafikverbindung fuer Videos verloren: {e} ({:?})", e.code()));
         self.video_lost += 1;
         let playing = self.video.is_some();
+        self.keep_place();
         self.video = None;
         self.tracks = None;
         self.vsurf = None;
@@ -2302,6 +2335,7 @@ impl App {
         log(|| text.clone());
         crash::write(&text);
         self.save();
+        self.keep_place();
         let long = START.get().is_some_and(|s| s.elapsed() > Duration::from_secs(30));
         let n = if long { 0 } else { std::env::var(AGAIN).ok().and_then(|v| v.parse().ok()).unwrap_or(0) };
         unsafe {
@@ -2328,6 +2362,7 @@ impl App {
         set(w!("Subtitles"), self.subs as u32);
         set(w!("ShowName"), self.title.on as u32);
         set(w!("FolderBar"), self.rail.side as u32);
+        set(w!("Resume"), self.resume as u32);
         set(w!("SeekStep"), self.seek_step);
         set(w!("AskDelete"), self.ask_delete as u32);
         set(w!("Sort"), index(&SORTS, self.sort));
@@ -2607,6 +2642,7 @@ const CMD_DELETE: usize = 13;
 const CMD_UPDATE: usize = 14;
 const CMD_FOLDERS: usize = 20;
 const CMD_NAME: usize = 30;
+const CMD_RESUME: usize = 35;
 const CMD_ASK: usize = 40;
 const CMD_LANG: usize = 45;
 const CMD_STEP: usize = 50;
@@ -3109,6 +3145,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             if !matches!(app.fade, Some((_, true))) {
                 log(|| "ausblenden".into());
                 app.save();
+                app.keep_place();
                 app.start_fade(true);
                 SetTimer(Some(hwnd), QUIT, 300, None);
             }
@@ -3116,6 +3153,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         WM_CLOSE | WM_DONE => {
             log(|| "Ende".into());
             app.save();
+            app.keep_place();
             app.video = None;
             app.tracks = None;
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -3287,6 +3325,7 @@ fn run() -> Result<()> {
                 _ => tracks::Subs::Auto,
             },
             rules: tracks::Rules { audio: shell::get_text(PREFER[0]), subs: shell::get_text(PREFER[1]) },
+            resume: shell::get_setting(w!("Resume"), 0) != 0,
             sub: None,
             updating: None,
             updated: false,
@@ -3388,7 +3427,8 @@ fn run() -> Result<()> {
             crash::alive();
             a.check_gpu();
             let mut wait = a.pump();
-            let have = a.shown.is_some() || a.vsurf.is_some() || a.failed;
+            let resumes = a.video.as_ref().is_some_and(|v| v.resume.is_some());
+            let have = a.shown.is_some() && !resumes || a.vsurf.is_some() || a.failed;
             let late = START.get().is_some_and(|s| s.elapsed() > if a.kind == Kind::Video { WAIT_VIDEO } else { WAIT_IMAGE });
             if !visible && !have && !late {
                 // Die Zeit bis zum ersten Bild nutzen, damit es sofort in HDR kommt.

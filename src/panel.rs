@@ -10,9 +10,9 @@ const FOOT: f32 = 52.0;
 const H: f32 = HEAD + ROW * ACTIONS.len() as f32 + FOOT;
 /// Zeilen der Einstellungen. Die Auswahl teilt sich die Breite rechts vom Namen.
 const LINE: f32 = 44.0;
-const LINES: usize = 11;
+const LINES: usize = 12;
 /// Zeilen mit Textfeld statt Auswahl: bevorzugter Ton und bevorzugte Untertitel.
-const FIELD: usize = 7;
+const FIELD: usize = 8;
 const PAD: f32 = 10.0;
 /// Platz fuer den Text im Feld.
 const FIELD_W: f32 = PICK_W - 4.0 - 2.0 * PAD;
@@ -114,6 +114,13 @@ impl App {
                 ],
             },
             Line { label: tr("Spulschritt"), picks: steps.collect() },
+            Line {
+                label: tr("Videos starten"),
+                picks: vec![
+                    (tr("Von vorn").into(), CMD_RESUME, !self.resume),
+                    (tr("An letzter Stelle").into(), CMD_RESUME + 1, self.resume),
+                ],
+            },
             Line {
                 label: tr("Vor dem Löschen"),
                 picks: vec![
