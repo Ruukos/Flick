@@ -2,6 +2,8 @@
 
 A small video editor that belongs to [Flick](https://github.com/Ruukos/Flick). Cut, join, save. Nothing to install, one exe.
 
+![Flick Video with three joined videos](https://raw.githubusercontent.com/Ruukos/Flick/main/docs/video-join.jpg)
+
 ## Start
 
 Put `flick-video.exe` next to `flick.exe`. Flick then shows **Edit** when you right-click a video. Flick Video opens with the size and position of Flick's window.

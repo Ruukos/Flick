@@ -2,6 +2,8 @@
 
 A small image editor that belongs to [Flick](https://github.com/Ruukos/Flick). Nothing to install, one exe.
 
+![Flick Image with crop frame and tools](https://raw.githubusercontent.com/Ruukos/Flick/main/docs/image-crop.jpg)
+
 ## Start
 
 Put `flick-image.exe` next to `flick.exe`. Flick then shows **Edit** when you right-click a picture. Flick Image opens with the size and position of Flick's window.
