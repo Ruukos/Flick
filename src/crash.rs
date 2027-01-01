@@ -135,7 +135,7 @@ pub fn file(name: &str) -> Option<PathBuf> {
 }
 
 pub fn remove() {
-    for f in ["crash.txt", "log.txt", "places.txt", "image-log.txt", "image-crash.txt"].into_iter().filter_map(file) {
+    for f in ["crash.txt", "log.txt", "places.txt", "image-log.txt", "image-crash.txt", "video-log.txt", "video-crash.txt"].into_iter().filter_map(file) {
         let _ = std::fs::remove_file(f);
     }
 }
