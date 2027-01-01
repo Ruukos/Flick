@@ -42,7 +42,7 @@ Flick is not code-signed, so Windows may show a "Windows protected your PC" warn
 |--|--|
 | Mouse wheel | next / previous file, the gallery fades in while you scroll |
 | Middle click (outside the gallery) | close |
-| Right-click | menu: open with, copy file, copy image, show in Explorer, delete, audio track, subtitles, sorting, repeat, mute, full screen, settings |
+| Right-click | menu: edit (if the editors `flick-image.exe` and `flick-video.exe` are next to `flick.exe`), open with, copy file, copy image, show in Explorer, delete, audio track, subtitles, sorting, repeat, mute, full screen, settings |
 | Click a gallery thumbnail | jump to that file |
 | Drag the gallery with the left button | flick through it with momentum; the faster the swipe and the larger the folder, the further it goes |
 | Middle click on the gallery | auto-scroll: move the mouse left or right to set speed and direction, click again to stop |

@@ -109,6 +109,7 @@ const TABLE: &[(&str, &str)] = &[
     ("Anpassen …", "Customize …"),
     ("Zurück", "Back"),
     ("Im Explorer anzeigen", "Show in Explorer"),
+    ("Bearbeiten", "Edit"),
     ("Öffnen mit", "Open with"),
     ("Andere App auswählen …", "Choose another app …"),
     ("Datei kopieren", "Copy file"),

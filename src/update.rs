@@ -272,6 +272,20 @@ fn install(exe: &Path, files: Vec<(String, Vec<u8>)>) -> std::result::Result<(),
     }
     for (n, d) in rest {
         let p = dir.join(&n);
+        // Die Editoren gehoeren dazu und kommen auch neu dazu.
+        if crate::shell::EDITORS.contains(&n.to_ascii_lowercase().as_str()) && d.starts_with(b"MZ") {
+            let old = self::old(&p);
+            let _ = std::fs::remove_file(&old);
+            let moved = std::fs::rename(&p, &old).is_ok();
+            if let Err(e) = std::fs::write(&p, d) {
+                crate::log(|| format!("Update: {n}: {e}"));
+                if moved {
+                    let _ = std::fs::remove_file(&p);
+                    let _ = std::fs::rename(&old, &p);
+                }
+            }
+            continue;
+        }
         let known = [".md", ".txt", ".cmd"].iter().any(|e| n.to_ascii_lowercase().ends_with(e));
         if known && p.is_file() {
             if let Err(e) = std::fs::write(&p, d) {
@@ -286,9 +300,11 @@ fn install(exe: &Path, files: Vec<(String, Vec<u8>)>) -> std::result::Result<(),
 pub fn clean() {
     std::thread::spawn(|| {
         let Ok(exe) = std::env::current_exe() else { return };
-        let old = old(&exe);
+        let mut left: Vec<PathBuf> = crate::shell::EDITORS.iter().map(|n| old(&exe.with_file_name(n))).collect();
+        left.push(old(&exe));
         for _ in 0..20 {
-            if !old.exists() || std::fs::remove_file(&old).is_ok() {
+            left.retain(|f| f.exists() && std::fs::remove_file(f).is_err());
+            if left.is_empty() {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
@@ -373,6 +389,23 @@ mod tests {
     #[test]
     fn hash_is_right() {
         assert_eq!(sha256(b"abc").unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn editors_come_along() {
+        let d = std::env::temp_dir().join(format!("flick-up-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let exe = d.join("flick.exe");
+        std::fs::write(&exe, "MZ1").unwrap();
+        std::fs::write(d.join("flick-image.exe"), "MZ1").unwrap();
+        let new = ["flick.exe", "flick-image.exe", "flick-video.exe", "fremd.exe"];
+        install(&exe, new.map(|n| (n.to_string(), b"MZ2".to_vec())).into()).unwrap();
+        for n in &new[..3] {
+            assert_eq!(std::fs::read(d.join(n)).unwrap(), b"MZ2", "{n}");
+        }
+        assert!(!d.join("fremd.exe").exists());
+        assert!(d.join("flick-image.old.exe").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

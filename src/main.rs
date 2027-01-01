@@ -2836,6 +2836,7 @@ const CMD_OPEN_OTHER: usize = 11;
 const CMD_SETTINGS: usize = 12;
 const CMD_DELETE: usize = 13;
 const CMD_UPDATE: usize = 14;
+const CMD_EDIT: usize = 15;
 const CMD_FOLDERS: usize = 20;
 const CMD_NAME: usize = 30;
 const CMD_RESUME: usize = 35;
@@ -3027,6 +3028,9 @@ unsafe fn show_menu(hwnd: HWND, p: *mut App) -> Result<()> {
             let _ = DestroyMenu(open);
         } else {
             clip::prepare(open, a.path.clone());
+            if shell::editor(a.kind).is_some() {
+                add(menu, CMD_EDIT, tr("Bearbeiten"), false)?;
+            }
             sub(menu, open, tr("Öffnen mit"))?;
             add(menu, CMD_COPY_FILE, tr("Datei kopieren"), false)?;
             if a.kind == Kind::Image {
@@ -3073,7 +3077,7 @@ unsafe fn show_menu(hwnd: HWND, p: *mut App) -> Result<()> {
     let c = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None);
     let _ = DestroyMenu(menu);
     let c = c.0 as usize;
-    if c == CMD_OPEN_OTHER || c >= CMD_OPEN {
+    if c == CMD_EDIT || c == CMD_OPEN_OTHER || c >= CMD_OPEN {
         // Im Vollbild laege das andere Programm hinter Flick, und ein Video soll nicht weiterlaufen.
         if (*p).full {
             toggle_fullscreen(hwnd, p);
@@ -3082,7 +3086,11 @@ unsafe fn show_menu(hwnd: HWND, p: *mut App) -> Result<()> {
             (*p).toggle_pause();
         }
         let path = (*p).path.clone();
-        let r = if c >= CMD_OPEN { clip::open_with(c - CMD_OPEN) } else { clip::open_dialog(hwnd, &path) };
+        let r = match c {
+            CMD_EDIT => shell::edit((*p).kind, &path),
+            CMD_OPEN_OTHER => clip::open_dialog(hwnd, &path),
+            _ => clip::open_with(c - CMD_OPEN),
+        };
         log(|| format!("Oeffnen mit: {r:?}"));
         // Abgebrochen ist kein Fehler.
         if r.is_err_and(|e| e.code() != ERROR_CANCELLED.to_hresult()) {

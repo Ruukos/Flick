@@ -287,6 +287,22 @@ pub fn register() {
     }
 }
 
+/// Die Editoren gehoeren zu Flick, sind aber eigene Programme und liegen neben flick.exe.
+pub const EDITORS: [&str; 2] = ["flick-image.exe", "flick-video.exe"];
+
+/// Der Editor fuer diese Art von Datei, falls es ihn hier gibt.
+pub fn editor(kind: Kind) -> Option<PathBuf> {
+    let name = EDITORS[if kind == Kind::Video { 1 } else { 0 }];
+    Some(std::env::current_exe().ok()?.with_file_name(name)).filter(|p| p.is_file())
+}
+
+/// Oeffnet die Datei im passenden Editor. Er bekommt nur den vollstaendigen Pfad.
+pub fn edit(kind: Kind, path: &Path) -> Result<()> {
+    let exe = editor(kind).ok_or(Error::from(ERROR_FILE_NOT_FOUND.to_hresult()))?;
+    std::process::Command::new(exe).arg(path).spawn()?;
+    Ok(())
+}
+
 /// Oeffnet den Ordner im Explorer und markiert die Datei.
 pub fn reveal(p: &Path) {
     let p = wide(&crate::long::brief(p));
