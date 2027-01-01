@@ -47,6 +47,54 @@ The "Edit" entry in Flick only appears if the matching editor is in the same fol
 - Freely assignable keys, mouse buttons and wheel combinations
 - Updates from GitHub with one click, never on their own
 
+[All functions and keys of Flick](#flick-in-detail)
+
+## Flick Image
+
+<!-- screenshots -->
+![Flick Image with a 16:9 crop frame and the tools on the right](docs/image-crop.jpg)
+
+| | |
+|--|--|
+| ![Sliders for light and color](docs/image-adjust.jpg)<br>Adjust light and color | ![Pixelated area in a picture](docs/image-pixelate.jpg)<br>Pixelate areas |
+<!-- /screenshots -->
+
+- **Crop** by dragging the edges, by typing width and height with an anchor point, or to a fixed aspect ratio such as 16:9 or your own
+- **Zoom and crop in one step** with the mouse wheel
+- **Straighten, rotate and mirror**
+- **Adjust** exposure, brightness, contrast, highlights, shadows, saturation, temperature and sharpness
+- **Pixelate** faces, license plates or anything else
+- **Resize** in pixels or percent, with a quality slider and the estimated file size
+- **Save** as JPG, PNG or WebP, or **copy** the result straight to the clipboard
+
+"Save copy" creates a new file next to the original. "Replace" overwrites the original, but only after a second click. Hold Space to compare with the original.
+
+[All functions and keys of Flick Image](https://github.com/Ruukos/Flick/blob/main/image/README.md)
+
+## Flick Video
+
+<!-- screenshots -->
+![Flick Video with three videos joined on the timeline](docs/video-join.jpg)
+
+| | |
+|--|--|
+| ![Crop frame in 9:16](docs/video-crop.jpg)<br>Crop, here to 9:16 | ![Export options with a size limit of 10 MB](docs/video-export.jpg)<br>Export options |
+<!-- /screenshots -->
+
+- **Trim** by dragging the ends of a clip, **cut out parts** from the middle
+- **Join** videos: drop more files into the window and drag the clips into the order you want
+- **Lossless** export when the cuts allow it: fast, and the picture stays untouched. Otherwise Flick Video tells you what would change and lets you choose
+- **Crop and rotate**, or save a single frame as PNG
+- **Sound**: change the volume, fade in and out, pick a track or remove it
+- **Size limit**: keep the file below 10 MB, for example, to send it in a chat
+- **Export** as video, sound only, GIF, WebP or APNG, as one file or one per clip
+
+The original is never overwritten; every export is a new file. Ctrl + C copies the result, ready to paste into a chat or folder.
+
+[All functions and keys of Flick Video](https://github.com/Ruukos/Flick/blob/main/video/README.md)
+
+## Flick in detail
+
 ### Controls
 
 | Input | Action |
@@ -138,50 +186,6 @@ HDR pictures in JPEG XR format (`.jxr`, for example HDR screenshots taken by Win
 - Gallery thumbnails for the whole folder are prepared in the background as soon as the gallery is used, and stay in memory (up to 192 MB). Very large folders keep the area around the current file.
 - Thumbnails are also cached on disk, so they appear at once the next time. The cache is in `%LOCALAPPDATA%\Flick\thumbs` and uses at most about 256 MB. You can delete that folder at any time while Flick is closed.
 - Videos use the hardware decoder and Direct3D 11. Nothing is drawn unless something changes.
-
-## Flick Image
-
-<!-- screenshots -->
-![Flick Image with a 16:9 crop frame and the tools on the right](docs/image-crop.jpg)
-
-| | |
-|--|--|
-| ![Sliders for light and color](docs/image-adjust.jpg)<br>Adjust light and color | ![Pixelated area in a picture](docs/image-pixelate.jpg)<br>Pixelate areas |
-<!-- /screenshots -->
-
-- **Crop** by dragging the edges, by typing width and height with an anchor point, or to a fixed aspect ratio such as 16:9 or your own
-- **Zoom and crop in one step** with the mouse wheel
-- **Straighten, rotate and mirror**
-- **Adjust** exposure, brightness, contrast, highlights, shadows, saturation, temperature and sharpness
-- **Pixelate** faces, license plates or anything else
-- **Resize** in pixels or percent, with a quality slider and the estimated file size
-- **Save** as JPG, PNG or WebP, or **copy** the result straight to the clipboard
-
-"Save copy" creates a new file next to the original. "Replace" overwrites the original, but only after a second click. Hold Space to compare with the original.
-
-[All functions and keys of Flick Image](https://github.com/Ruukos/Flick/blob/main/image/README.md)
-
-## Flick Video
-
-<!-- screenshots -->
-![Flick Video with three videos joined on the timeline](docs/video-join.jpg)
-
-| | |
-|--|--|
-| ![Crop frame in 9:16](docs/video-crop.jpg)<br>Crop, here to 9:16 | ![Export options with a size limit of 10 MB](docs/video-export.jpg)<br>Export options |
-<!-- /screenshots -->
-
-- **Trim** by dragging the ends of a clip, **cut out parts** from the middle
-- **Join** videos: drop more files into the window and drag the clips into the order you want
-- **Lossless** export when the cuts allow it: fast, and the picture stays untouched. Otherwise Flick Video tells you what would change and lets you choose
-- **Crop and rotate**, or save a single frame as PNG
-- **Sound**: change the volume, fade in and out, pick a track or remove it
-- **Size limit**: keep the file below 10 MB, for example, to send it in a chat
-- **Export** as video, sound only, GIF, WebP or APNG, as one file or one per clip
-
-The original is never overwritten; every export is a new file. Ctrl + C copies the result, ready to paste into a chat or folder.
-
-[All functions and keys of Flick Video](https://github.com/Ruukos/Flick/blob/main/video/README.md)
 
 ## For all three apps
 
