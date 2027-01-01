@@ -23,6 +23,7 @@ mod trash;
 mod tracks;
 mod update;
 mod video;
+mod watch;
 
 use backdrop::{Backdrop, BACKDROPS};
 use cache::{Cache, Slot};
@@ -63,6 +64,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 pub const WM_READY: u32 = WM_APP + 1;
 pub const WM_MEDIA: u32 = WM_APP + 2;
 const WM_LIST: u32 = WM_APP + 3;
+const WM_CHANGED: u32 = WM_APP + 40;
 pub const WM_THUMB: u32 = WM_APP + 4;
 const WM_FULLSCREEN: u32 = WM_APP + 5;
 const WM_MENU: u32 = WM_APP + 6;
@@ -255,6 +257,13 @@ struct App {
     left: Option<Item>,
     cur: usize,
     list_gen: usize,
+    /// Beobachtet den gezeigten Ordner.
+    watch: Option<watch::Watch>,
+    watch_id: usize,
+    /// Im Ordner hat sich etwas geaendert, die Liste ist noch nicht neu angefordert.
+    stale: bool,
+    /// Diese Liste kommt von einer solchen Aenderung und nicht von einer Eingabe.
+    quiet: Option<usize>,
     /// Diese Liste gehoert zu einem anderen Ordner und wird von vorn gezeigt.
     opening: Option<usize>,
     rail: folders::Rail,
@@ -502,6 +511,7 @@ impl App {
     fn set_list(&mut self, list: Vec<Item>) {
         // Seit dem Anfordern kann schon gescrollt worden sein: an der aktuellen Datei ausrichten.
         let Some(i) = list.iter().position(|i| i.path == self.path) else { return };
+        self.watch_folder();
         {
             let mut st = self.cache.st.lock().unwrap();
             st.set_list(list.clone(), i);
@@ -526,6 +536,90 @@ impl App {
         self.thumb_range = 0..0;
         self.cache.wake();
         self.dirty = true;
+    }
+
+    /// Beobachtet den Ordner der gezeigten Datei.
+    fn watch_folder(&mut self) {
+        let Some(dir) = self.path.parent().filter(|d| self.watch.as_ref().is_none_or(|w| w.dir != *d)) else { return };
+        self.watch_id += 1;
+        self.stale = false;
+        self.watch = watch::Watch::new(dir, self.hwnd.0 as usize, WM_CHANGED, self.watch_id).ok();
+    }
+
+    /// Laedt die Liste nach, wenn sich im Ordner etwas geaendert hat. Nie, waehrend die Galerie gerade bewegt wird.
+    fn refresh(&mut self) {
+        if !self.stale || self.deleting.is_some() || self.opening.is_some() || self.quiet.is_some() || self.moving_strip() {
+            return;
+        }
+        self.stale = false;
+        self.list_gen += 1;
+        self.quiet = Some(self.list_gen);
+        let Some(dir) = self.path.parent().map(|p| p.to_path_buf()) else { return };
+        let (hwnd, gen, key, desc) = (self.hwnd.0 as usize, self.list_gen, self.sort, self.desc);
+        let (old, file, origin) = (self.list.clone(), self.path.clone(), self.origin);
+        std::thread::spawn(move || {
+            let mut v = shell::folder_items(&dir);
+            if key == SortKey::Explorer {
+                // Neue Dateien stehen dort hinten, bis man im Explorer neu sortiert.
+                let base = shell::explorer_items(origin, &file).unwrap_or_else(|| old.to_vec());
+                v = shell::merge(base, v, &old, &dir);
+            } else {
+                if key == SortKey::Taken {
+                    dates::fill(&mut v);
+                }
+                shell::sort(&mut v, key, desc);
+            }
+            post_list(hwnd, gen, v);
+        });
+    }
+
+    fn moving_strip(&self) -> bool {
+        self.strip.free() || matches!(self.drag, Drag::Strip(..))
+    }
+
+    /// Neue Liste nach einer Aenderung im Ordner.
+    fn refreshed(&mut self, list: Vec<Item>) {
+        if self.moving_strip() {
+            self.stale = true;
+            return;
+        }
+        // Leer ist ein Ordner auch, wenn das Laufwerk gerade weg ist. Dann lieber alles stehen lassen.
+        if list.is_empty() {
+            return;
+        }
+        if self.empty {
+            return self.set_folder(list);
+        }
+        let stat = |i: &Item| (i.mtime, i.size);
+        if list.len() == self.list.len() && list.iter().zip(self.list.iter()).all(|(a, b)| a.path == b.path && stat(a) == stat(b)) {
+            return;
+        }
+        let before = self.list.iter().find(|i| i.path == self.path).map(stat);
+        let Some(now) = list.iter().find(|i| i.path == self.path).map(stat) else {
+            if !self.path.exists() {
+                self.replaced(list, before);
+            }
+            return;
+        };
+        // Ein laufendes Video nicht stoeren, ausser es liess sich vorher nicht oeffnen, etwa beim Kopieren.
+        let edited = (self.kind == Kind::Image || self.failed) && now.1 > 0 && before.is_some_and(|b| b.0 != 0 && b != now);
+        self.set_list(list);
+        if edited {
+            self.left = None;
+            self.forget(&[self.path.clone()]);
+            self.enter();
+            self.cache.wake();
+        }
+    }
+
+    /// Die gezeigte Datei gibt es nicht mehr. Wurde sie umbenannt, geht es mit ihr weiter, sonst rueckt die naechste nach.
+    fn replaced(&mut self, list: Vec<Item>, before: Option<(u64, u64)>) {
+        let Some(next) = successor(&self.list, self.cur, &list, before) else { return };
+        log(|| format!("nicht mehr da: {}", self.path.display()));
+        self.forget(&[self.path.clone()]);
+        (self.path, self.kind) = (next.path.clone(), next.kind);
+        self.set_list(list);
+        self.enter();
     }
 
     /// Verwirft alles, was von diesen Dateien im Speicher liegt.
@@ -2586,6 +2680,7 @@ impl App {
         if self.seek.as_ref().is_some_and(|s| s.at.elapsed() > Duration::from_secs(1)) {
             self.seek_done();
         }
+        self.refresh();
         self.update_video();
         self.update_tracks();
         self.update_anim();
@@ -3131,6 +3226,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             app.update_bar();
         }
         WM_COPIED => app.toast(if w.0 != 0 { tr("Bild kopiert").into() } else { tr("Kopieren fehlgeschlagen").into() }),
+        WM_CHANGED => app.stale |= w.0 == app.watch_id,
         WM_ACTIVATEAPP => app.check_file(w.0 != 0),
         WM_THUMB => app.dirty |= app.strip.alpha > 0.0 || app.rail.strip.alpha > 0.0,
         WM_UPDATE => app.update_step(*Box::from_raw(l.0 as *mut update::Step)),
@@ -3203,7 +3299,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 // Aus dem Papierkorb zurueckgeholte Dateien gibt es wieder.
                 list.retain(|i| !app.gone.contains(&i.path) || i.path.exists());
             }
-            if w.0 == app.list_gen {
+            if app.quiet.take_if(|g| *g == w.0).is_some() {
+                // Inzwischen kann eine Eingabe eine andere Liste angefordert haben.
+                if w.0 == app.list_gen {
+                    app.refreshed(*list);
+                }
+            } else if w.0 == app.list_gen {
                 if app.opening.take_if(|g| *g == w.0).is_some() {
                     app.set_folder(*list);
                 } else {
@@ -3273,6 +3374,15 @@ fn load_list(hwnd: usize, gen: usize, dir: PathBuf, file: Option<PathBuf>, key: 
             }
         }
     });
+}
+
+/// Nachfolger einer verschwundenen Datei: dieselbe unter neuem Namen, sonst die naechste, am Ende die vorige.
+fn successor<'a>(old: &[Item], cur: usize, new: &'a [Item], stat: Option<(u64, u64)>) -> Option<&'a Item> {
+    let was: std::collections::HashSet<&PathBuf> = old.iter().map(|i| &i.path).collect();
+    let at: HashMap<&PathBuf, &Item> = new.iter().map(|i| (&i.path, i)).collect();
+    let renamed = stat.filter(|s| s.0 != 0).and_then(|s| new.iter().find(|i| (i.mtime, i.size) == s && !was.contains(&i.path)));
+    let near = || old.iter().skip(cur + 1).chain(old.iter().take(cur).rev()).find_map(|i| at.get(&i.path).copied());
+    renamed.or_else(near).or(new.first())
 }
 
 fn post_list(hwnd: usize, gen: usize, v: Vec<Item>) {
@@ -3448,6 +3558,10 @@ fn run() -> Result<()> {
             list,
             cur: 0,
             list_gen: 0,
+            watch: None,
+            watch_id: 0,
+            stale: false,
+            quiet: None,
             origin,
             sort,
             desc,
@@ -3617,6 +3731,17 @@ mod tests {
         assert!((a.0 - b.0 as f64).abs() < 1e-3 && (a.1 - b.1 as f64).abs() < 1e-3, "{a:?} {b:?}");
         assert_eq!(super::anchored(2.0, (0.0, 0.0), 0.1, 8.0, (0.0, 0.0), (0.0, 0.0)).0, 1.0);
         assert_eq!(super::anchored(2.0, (0.0, 0.0), 9.0, 8.0, (0.0, 0.0), (0.0, 0.0)).0, 8.0);
+    }
+
+    #[test]
+    fn nachfolger_einer_verschwundenen_datei() {
+        let it = |n: &str, t| super::Item { mtime: t, size: 9, ..super::shell::item(n.into()).unwrap() };
+        let old = [it("a.jpg", 1), it("b.jpg", 2), it("c.jpg", 3)];
+        let name = |cur, new: &[super::Item], t| super::successor(&old, cur, new, Some((t, 9))).unwrap().path.display().to_string();
+        assert_eq!(name(1, &[it("a.jpg", 1), it("c.jpg", 3), it("neu.jpg", 7)], 2), "c.jpg");
+        assert_eq!(name(1, &[it("a.jpg", 1), it("c.jpg", 3), it("x.jpg", 2)], 2), "x.jpg");
+        assert_eq!(name(2, &[it("a.jpg", 1), it("b.jpg", 2)], 3), "b.jpg");
+        assert_eq!(name(0, &[it("neu.jpg", 7)], 1), "neu.jpg");
     }
 
     #[test]

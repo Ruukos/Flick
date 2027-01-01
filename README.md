@@ -72,6 +72,8 @@ The settings (right-click, "Settings …") also hold the background, the gallery
 
 "Copy file" works like Ctrl+C in Explorer. "Copy image" puts the picture itself on the clipboard at full resolution, ready to paste into Paint or a chat. If you edit the current file in another program, Flick reloads it when you come back.
 
+Flick watches the open folder: new, renamed, changed and deleted files show up in the gallery by themselves after a moment, and the current picture stays where it is. If the current file itself is deleted elsewhere, Flick moves on to the next one.
+
 Deleting moves the current file to the Recycle Bin and shows the next one. Flick asks first; tick "Don't ask again" to skip that, and turn it back on in the settings under "Before deleting". If a file cannot go to the Recycle Bin, for example on a USB stick or a network drive, there is always a prompt before it is deleted for good.
 
 With "Start videos" set to "Where you left off", Flick remembers the position when you close a video or move on to another file, and resumes there the next time. Videos left within the first or last few seconds start from the beginning, and so do long ones left during the credits. This is off by default. A video is recognized by its file name and size, so it can move to another folder. The positions of the last 1000 videos are kept in `%LOCALAPPDATA%\Flick\places.txt`, without the file names; "Unregister" deletes the file.

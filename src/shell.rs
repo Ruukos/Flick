@@ -167,6 +167,18 @@ pub fn explorer_items(origin: usize, file: &Path) -> Option<Vec<Item>> {
     }
 }
 
+/// Neuer Stand eines Ordners in der Reihenfolge von `base`. Was es vorher noch nicht gab, kommt ans Ende.
+pub fn merge(base: Vec<Item>, mut now: Vec<Item>, old: &[Item], dir: &Path) -> Vec<Item> {
+    sort(&mut now, SortKey::Name, false);
+    let mut left: std::collections::HashMap<PathBuf, Item> = now.iter().map(|i| (i.path.clone(), i.clone())).collect();
+    // Suchergebnisse im Explorer koennen auch Dateien aus anderen Ordnern enthalten.
+    let keep = |i: Item| left.remove(&i.path).or_else(|| (i.path.parent() != Some(dir)).then_some(i));
+    let mut out: Vec<Item> = base.into_iter().filter_map(keep).collect();
+    let known: std::collections::HashSet<&PathBuf> = old.iter().map(|i| &i.path).collect();
+    out.extend(now.into_iter().filter(|i| left.contains_key(&i.path) && !known.contains(&i.path)));
+    out
+}
+
 unsafe fn view_items(disp: &IDispatch) -> Option<Vec<Item>> {
     let sp: windows::Win32::System::Com::IServiceProvider = disp.cast().ok()?;
     let browser: IShellBrowser = sp.QueryService(&SID_STopLevelBrowser).ok()?;
@@ -331,5 +343,17 @@ mod tests {
         assert_eq!(order(SortKey::Taken, true), "10 1 2");
         assert_eq!(order(SortKey::Size, false), "1 10 2");
         assert_eq!(order(SortKey::Type, false), "10 1 2");
+    }
+
+    #[test]
+    fn neue_dateien_hinter_der_reihenfolge_des_explorers() {
+        let it = |n: &str, t| Item { mtime: t, ..item(Path::new("d").join(n)).unwrap() };
+        let base = vec![it("c.jpg", 0), it("a.jpg", 0), it("weg.jpg", 0), item("e/fremd.jpg".into()).unwrap()];
+        let old = [it("a.jpg", 1), it("c.jpg", 1), it("gefiltert.jpg", 1)];
+        let now = vec![it("neu10.jpg", 5), it("a.jpg", 2), it("c.jpg", 1), it("gefiltert.jpg", 1), it("neu2.jpg", 5)];
+        let v = merge(base, now, &old, Path::new("d"));
+        let names: Vec<_> = v.iter().map(|i| i.path.file_name().unwrap().to_str().unwrap()).collect();
+        assert_eq!(names, ["c.jpg", "a.jpg", "fremd.jpg", "neu2.jpg", "neu10.jpg"]);
+        assert_eq!(v[1].mtime, 2);
     }
 }
