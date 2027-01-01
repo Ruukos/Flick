@@ -296,10 +296,11 @@ pub fn editor(kind: Kind) -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.with_file_name(name)).filter(|p| p.is_file())
 }
 
-/// Oeffnet die Datei im passenden Editor. Er bekommt nur den vollstaendigen Pfad.
-pub fn edit(kind: Kind, path: &Path) -> Result<()> {
+/// Oeffnet die Datei im passenden Editor. Er bekommt den vollstaendigen Pfad und in FLICK_WINDOW den
+/// Platz fuer sein Fenster: x,y,Breite,Hoehe in Bildschirmpixeln und normal, max oder full.
+pub fn edit(kind: Kind, path: &Path, window: &str) -> Result<()> {
     let exe = editor(kind).ok_or(Error::from(ERROR_FILE_NOT_FOUND.to_hresult()))?;
-    std::process::Command::new(exe).arg(path).spawn()?;
+    std::process::Command::new(exe).arg(path).env("FLICK_WINDOW", window).spawn()?;
     Ok(())
 }
 

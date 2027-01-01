@@ -2552,21 +2552,31 @@ impl App {
         set(w!("Descending"), self.desc as u32);
         set(w!("Background"), index(&BACKDROPS, self.backdrop));
         set(w!("Gallery"), index(&MODES, self.strip.mode));
+        let (r, zoomed) = self.place();
+        set(w!("Maximized"), zoomed as u32);
+        for (k, v) in [(w!("X"), r.left), (w!("Y"), r.top), (w!("W"), r.right - r.left), (w!("H"), r.bottom - r.top)] {
+            set(k, v as u32);
+        }
+    }
+
+    /// Platz des Fensters auf dem Bildschirm, wenn es weder maximiert noch im Vollbild ist, und ob es maximiert ist.
+    fn place(&self) -> (RECT, bool) {
         let mut r = self.restore;
         unsafe {
             let mut pl = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
             let _ = GetWindowPlacement(self.hwnd, &mut pl);
-            let zoomed = IsZoomed(self.hwnd).as_bool()
-                || (IsIconic(self.hwnd).as_bool() && pl.flags.contains(WPF_RESTORETOMAXIMIZED));
-            if zoomed || IsIconic(self.hwnd).as_bool() {
+            let small = IsIconic(self.hwnd).as_bool();
+            let zoomed = IsZoomed(self.hwnd).as_bool() || (small && pl.flags.contains(WPF_RESTORETOMAXIMIZED));
+            if zoomed || small {
+                // Diese Angabe zaehlt ab der Arbeitsflaeche, nicht ab der Bildschirmecke (Taskleiste oben oder links).
                 r = pl.rcNormalPosition;
+                let m = monitor(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST));
+                let (x, y) = (m.rcWork.left - m.rcMonitor.left, m.rcWork.top - m.rcMonitor.top);
+                r = RECT { left: r.left + x, top: r.top + y, right: r.right + x, bottom: r.bottom + y };
             } else if !self.full {
                 let _ = GetWindowRect(self.hwnd, &mut r);
             }
-            set(w!("Maximized"), zoomed as u32);
-        }
-        for (k, v) in [(w!("X"), r.left), (w!("Y"), r.top), (w!("W"), r.right - r.left), (w!("H"), r.bottom - r.top)] {
-            set(k, v as u32);
+            (r, zoomed)
         }
     }
 
@@ -3078,6 +3088,9 @@ unsafe fn show_menu(hwnd: HWND, p: *mut App) -> Result<()> {
     let _ = DestroyMenu(menu);
     let c = c.0 as usize;
     if c == CMD_EDIT || c == CMD_OPEN_OTHER || c >= CMD_OPEN {
+        let (r, zoomed) = (*p).place();
+        let state = if (*p).full { "full" } else if zoomed { "max" } else { "normal" };
+        let window = format!("{},{},{},{},{state}", r.left, r.top, r.right - r.left, r.bottom - r.top);
         // Im Vollbild laege das andere Programm hinter Flick, und ein Video soll nicht weiterlaufen.
         if (*p).full {
             toggle_fullscreen(hwnd, p);
@@ -3087,11 +3100,11 @@ unsafe fn show_menu(hwnd: HWND, p: *mut App) -> Result<()> {
         }
         let path = (*p).path.clone();
         let r = match c {
-            CMD_EDIT => shell::edit((*p).kind, &path),
+            CMD_EDIT => shell::edit((*p).kind, &path, &window),
             CMD_OPEN_OTHER => clip::open_dialog(hwnd, &path),
             _ => clip::open_with(c - CMD_OPEN),
         };
-        log(|| format!("Oeffnen mit: {r:?}"));
+        log(|| format!("Oeffnen mit: {r:?}, Fenster {window}"));
         // Abgebrochen ist kein Fehler.
         if r.is_err_and(|e| e.code() != ERROR_CANCELLED.to_hresult()) {
             (*p).toast(tr("Öffnen fehlgeschlagen").into());
