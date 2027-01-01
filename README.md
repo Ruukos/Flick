@@ -123,6 +123,8 @@ Acrylic, Transparent, Black or Accent. "Accent" is a solid dark background with 
 
 Flick uses the decoders built into Windows. JPEG, PNG, GIF (animated), BMP, TIFF, ICO, H.264, WMV and others always work. HEIC, HEVC, AV1, WebP, AVIF, JPEG XL and camera RAW need the matching extension from the Microsoft Store; many of them are preinstalled. Animated WebP only shows the first frame.
 
+If a video does not play, Flick names the reason: the video format and the extension that is usually missing, or that the file is damaged, empty or cannot be opened. Opening a folder from the folder bar starts with its first file in the current sorting, which can be a video.
+
 HDR pictures in JPEG XR format (`.jxr`, for example HDR screenshots taken by Windows) are shown in real HDR when HDR is switched on for the monitor. On SDR monitors, in the gallery and with "Copy image" they are converted so that highlights keep their detail.
 
 ## Why it is fast

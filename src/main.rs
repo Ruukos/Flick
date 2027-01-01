@@ -65,6 +65,7 @@ pub const WM_READY: u32 = WM_APP + 1;
 pub const WM_MEDIA: u32 = WM_APP + 2;
 const WM_LIST: u32 = WM_APP + 3;
 const WM_CHANGED: u32 = WM_APP + 40;
+const WM_WHY: u32 = WM_APP + 41;
 pub const WM_THUMB: u32 = WM_APP + 4;
 const WM_FULLSCREEN: u32 = WM_APP + 5;
 const WM_MENU: u32 = WM_APP + 6;
@@ -214,6 +215,10 @@ struct App {
     video_lost: u32,
     gen: usize,
     open_video_at: Option<Instant>,
+    /// Zweiter Versuch fuer dieses Video, auf einem anderen Weg.
+    again: bool,
+    /// Grund, warum das Video nicht laeuft.
+    why: String,
     last_nav: Option<Instant>,
     anim: (usize, Instant),
     zoom: f32,
@@ -764,6 +769,7 @@ impl App {
         self.seek = None;
         self.vsurf = None;
         self.failed = false;
+        self.again = false;
         self.empty = false;
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
@@ -843,7 +849,7 @@ impl App {
         self.open_video_at = None;
         let mgr = self.video_manager();
         match mgr.and_then(|mgr| Video::open(
-            &mgr, self.hwnd, &self.path, self.gen, self.gain(), self.muted, self.repeat,
+            &mgr, self.hwnd, &self.path, self.gen, self.gain(), self.muted, self.repeat, self.again,
         )) {
             Ok(mut v) => {
                 // Immer bestimmen: Die Option laesst sich auch waehrend des Videos einschalten.
@@ -853,7 +859,7 @@ impl App {
             }
             Err(e) => {
                 log(|| format!("Media Engine: {e}"));
-                self.video_failed();
+                self.video_trouble(e.code().0 as u32);
             }
         }
     }
@@ -866,7 +872,34 @@ impl App {
         place::set(key, at, v.duration());
     }
 
+    /// Ein Video laesst sich nicht oeffnen. Erst der zweite Versuch zaehlt: Die Datei kann gerade noch geschrieben werden,
+    /// oder Windows kommt mit ihrem Pfad nicht zurecht.
+    fn video_trouble(&mut self, code: u32) {
+        if !self.again && self.video.as_ref().is_none_or(|v| !v.ready) {
+            self.again = true;
+            (self.video, self.tracks, self.seek) = (None, None, None);
+            // Spaete Meldungen des ersten Versuchs sollen den zweiten nicht stoeren.
+            self.gen += 1;
+            self.open_video_at = Some(Instant::now() + Duration::from_millis(300));
+            return;
+        }
+        self.video_failed();
+        self.why = format!("{} 0x{code:08X}", tr("Fehler"));
+        let (hwnd, gen, path, error) = (self.hwnd.0 as usize, self.gen, self.path.clone(), self.why.clone());
+        std::thread::spawn(move || {
+            let Some(t) = video::diagnose(&path) else { return };
+            log(|| format!("{}: {t}", path.display()));
+            let p = Box::into_raw(Box::new(format!("{t}\n{error}")));
+            unsafe {
+                if PostMessageW(Some(HWND(hwnd as _)), WM_WHY, WPARAM(gen), LPARAM(p as isize)).is_err() {
+                    drop(Box::from_raw(p));
+                }
+            }
+        });
+    }
+
     fn video_failed(&mut self) {
+        self.why.clear();
         self.video = None;
         self.tracks = None;
         self.seek = None;
@@ -878,13 +911,13 @@ impl App {
         self.dirty = true;
     }
 
-    fn media_event(&mut self, gen: usize, ev: i32, p2: u32) {
+    fn media_event(&mut self, gen: usize, ev: i32, p1: u32, p2: u32) {
         if gen != self.gen {
             return;
         }
         if ev == MF_MEDIA_ENGINE_EVENT_ERROR.0 {
-            log(|| format!("Video-Fehler {p2:#x}"));
-            return self.video_failed();
+            log(|| format!("Video-Fehler {p1}, {p2:#x}: {}", self.path.display()));
+            return self.video_trouble(p2);
         }
         let Some(v) = &mut self.video else { return };
         if ev == MF_MEDIA_ENGINE_EVENT_LOADEDDATA.0 || ev == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY.0 {
@@ -1320,14 +1353,14 @@ impl App {
             if self.failed {
                 let name = self.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let hint = if self.kind == Kind::Video {
-                    tr("Windows hat für dieses Video keinen passenden Decoder.")
+                    tr("Windows kann dieses Video nicht abspielen.")
                 } else {
                     tr("Windows kann dieses Bild nicht lesen.")
                 };
                 let text = if self.empty {
                     tr("In diesem Ordner sind keine Fotos oder Videos mehr.").into()
                 } else {
-                    format!("{name}\n{hint}")
+                    format!("{name}\n{hint}{}{}", if self.why.is_empty() { "" } else { "\n" }, self.why)
                 };
                 self.label(&d, &text, self.size.1 / 2.0)?;
             } else if let Some((t, _)) = &self.toast {
@@ -3292,7 +3325,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             app.dirty = true;
         }
         WM_READY => app.pull(),
-        WM_MEDIA => app.media_event(w.0, l.0 as i32, (l.0 >> 32) as u32),
+        WM_MEDIA => app.media_event(w.0, l.0 as i32 & 0xffff, (l.0 >> 16) as u32 & 0xff, (l.0 >> 32) as u32),
+        WM_WHY => {
+            let t = *Box::from_raw(l.0 as *mut String);
+            if w.0 == app.gen && app.failed {
+                app.why = t;
+                app.dirty = true;
+            }
+        }
         WM_LIST => {
             let mut list = Box::from_raw(l.0 as *mut Vec<Item>);
             if !app.gone.is_empty() {
@@ -3514,6 +3554,8 @@ fn run() -> Result<()> {
             video_lost: 0,
             gen: 0,
             open_video_at: None,
+            again: false,
+            why: String::new(),
             last_nav: None,
             anim: (0, now),
             zoom: 1.0,

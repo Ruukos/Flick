@@ -447,6 +447,26 @@ fn pick(all: &[Stream], silent: bool, subs: Subs, rules: &Rules) -> Choice {
     Choice { audio, sub: sub.map_or(-1, |s| s.index) }
 }
 
+/// Codec des Videobilds, zum Beispiel "hevc". Err: Der Aufbau der Datei ist nicht lesbar.
+pub fn video_codec(path: &Path) -> std::result::Result<Option<String>, i32> {
+    let name = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| 0)?;
+    let mut p = std::ptr::null_mut();
+    let r = unsafe { fm_open(name.as_ptr(), &mut p) };
+    if r < 0 {
+        return Err(r);
+    }
+    let m = Media(p);
+    let mut raw: RawStream = unsafe { std::mem::zeroed() };
+    let mut i = 0;
+    while unsafe { fm_stream(m.0, i, &mut raw) } == 0 {
+        if raw.kind == 4 {
+            return Ok(Some(text(&raw.codec)));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
 /// Liest die Datei der Wiedergabe voraus und verteilt Ton und Untertitel.
 fn read(s: Arc<Shared>, path: PathBuf, silent: bool, subs: Subs, rules: Rules) {
     let t = Instant::now();

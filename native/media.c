@@ -93,6 +93,8 @@ int fm_stream(Media *m, int i, FmStream *s) {
     memset(s, 0, sizeof *s);
     s->index = i;
     s->kind = p->codec_type == AVMEDIA_TYPE_AUDIO ? 0 : p->codec_type == AVMEDIA_TYPE_SUBTITLE ? 1 : 2;
+    // Titelbilder zaehlen nicht als Video.
+    if (p->codec_type == AVMEDIA_TYPE_VIDEO && !(st->disposition & AV_DISPOSITION_ATTACHED_PIC)) s->kind = 4;
     if (s->kind < 2 && !avcodec_find_decoder(p->codec_id)) s->kind = 3;
     s->channels = p->ch_layout.nb_channels;
     s->is_default = !!(st->disposition & AV_DISPOSITION_DEFAULT);

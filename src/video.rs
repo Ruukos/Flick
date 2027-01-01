@@ -1,5 +1,6 @@
 //! Videowiedergabe mit der in Windows eingebauten, hardwarebeschleunigten Media Engine.
 use crate::decode::{ensure_mf, wide};
+use crate::lang::tr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::core::*;
@@ -19,9 +20,9 @@ struct Notify {
 }
 
 impl IMFMediaEngineNotify_Impl for Notify_Impl {
-    fn EventNotify(&self, event: u32, _p1: usize, p2: u32) -> Result<()> {
+    fn EventNotify(&self, event: u32, p1: usize, p2: u32) -> Result<()> {
         unsafe {
-            let l = LPARAM(((p2 as isize) << 32) | event as isize);
+            let l = LPARAM(((p2 as isize) << 32) | ((p1 & 0xff) << 16) as isize | event as isize);
             let _ = PostMessageW(Some(HWND(self.hwnd as _)), crate::WM_MEDIA, WPARAM(self.gen), l);
         }
         Ok(())
@@ -50,7 +51,7 @@ struct SendEngine(IMFMediaEngine);
 unsafe impl Send for SendEngine {}
 
 impl Video {
-    pub fn open(mgr: &IMFDXGIDeviceManager, hwnd: HWND, path: &Path, gen: usize, vol: f64, muted: bool, repeat: bool) -> Result<Self> {
+    pub fn open(mgr: &IMFDXGIDeviceManager, hwnd: HWND, path: &Path, gen: usize, vol: f64, muted: bool, repeat: bool, stream: bool) -> Result<Self> {
         ensure_mf();
         unsafe {
             let mut a = None;
@@ -68,7 +69,14 @@ impl Video {
             v.engine.SetLoop(repeat)?;
             v.engine.SetAutoPlay(true)?;
             let w = wide(path);
-            v.engine.SetSource(&BSTR::from_wide(&w[..w.len() - 1]))?;
+            if stream {
+                // Windows bekommt nur die Endung zu sehen, mit Sonderzeichen im Pfad hat es so nichts zu tun.
+                let s = MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, PCWSTR(w.as_ptr()))?;
+                let ext = path.extension().unwrap_or_default().to_string_lossy();
+                v.engine.cast::<IMFMediaEngineEx>()?.SetSourceFromByteStream(&s, &BSTR::from(format!("video.{ext}")))?;
+            } else {
+                v.engine.SetSource(&BSTR::from_wide(&w[..w.len() - 1]))?;
+            }
             Ok(v)
         }
     }
@@ -281,4 +289,40 @@ impl Drop for Lock {
             let _ = self.0.ReleaseSync(0);
         }
     }
+}
+
+/// Warum Windows ein Video nicht abspielt, soweit es sich herausfinden laesst.
+pub fn diagnose(path: &Path) -> Option<String> {
+    match std::fs::File::open(path).and_then(|f| f.metadata()) {
+        Err(e) => return Some(format!("{} {e}", tr("Die Datei lässt sich nicht öffnen:"))),
+        Ok(m) if m.len() == 0 => return Some(tr("Die Datei ist leer.").into()),
+        _ => {}
+    }
+    let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    match crate::tracks::video_codec(path) {
+        Ok(Some(c)) => Some(codec_hint(&c)),
+        Ok(None) => Some(tr("Die Datei enthält kein Video.").into()),
+        // Nur diese Formate kennt Flick selbst gut genug fuer so ein Urteil.
+        Err(_) if ["mp4", "m4v", "mov", "3gp", "3g2", "mkv", "webm"].contains(&ext.as_str()) => {
+            Some(tr("Die Datei ist beschädigt oder noch nicht vollständig.").into())
+        }
+        Err(_) => None,
+    }
+}
+
+fn codec_hint(codec: &str) -> String {
+    let (name, store) = match codec {
+        "hevc" => ("HEVC (H.265)", "HEVC Video Extensions"),
+        "av1" => ("AV1", "AV1 Video Extension"),
+        "vp9" => ("VP9", "VP9 Video Extensions"),
+        "vp8" => ("VP8", "VP9 Video Extensions"),
+        "mpeg2video" => ("MPEG-2", "MPEG-2 Video Extension"),
+        "h264" => ("H.264", ""),
+        c => (c, ""),
+    };
+    let t = tr("Das Videoformat ist {}.").replace("{}", name);
+    if store.is_empty() {
+        return t;
+    }
+    format!("{t}\n{}", tr("Dafür fehlt meistens „{}“ aus dem Microsoft Store.").replace("{}", store))
 }

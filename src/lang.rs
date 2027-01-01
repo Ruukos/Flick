@@ -227,7 +227,14 @@ const TABLE: &[(&str, &str)] = &[
     ("Alles auf Standard zurückgesetzt", "Everything reset to defaults"),
     ("war bisher", "was previously"),
     // Meldungen
-    ("Windows hat für dieses Video keinen passenden Decoder.", "Windows has no suitable decoder for this video."),
+    ("Windows kann dieses Video nicht abspielen.", "Windows cannot play this video."),
+    ("Die Datei lässt sich nicht öffnen:", "The file cannot be opened:"),
+    ("Die Datei ist leer.", "The file is empty."),
+    ("Die Datei enthält kein Video.", "The file contains no video."),
+    ("Die Datei ist beschädigt oder noch nicht vollständig.", "The file is damaged or not complete yet."),
+    ("Das Videoformat ist {}.", "The video format is {}."),
+    ("Dafür fehlt meistens „{}“ aus dem Microsoft Store.", "This usually means that “{}” from the Microsoft Store is missing."),
+    ("Fehler", "Error"),
     ("Windows kann dieses Bild nicht lesen.", "Windows cannot read this image."),
     ("Keine unterstützten Fotos oder Videos gefunden.", "No supported photos or videos found."),
     ("Flick konnte nicht starten:", "Flick could not start:"),
@@ -258,7 +265,7 @@ mod tests {
             include_str!("folders.rs"),
             include_str!("info.rs"),
             include_str!("setup.rs"),
-            include_str!("trash.rs"), include_str!("update.rs"), include_str!("edit.rs"), include_str!("tracks.rs"),
+            include_str!("trash.rs"), include_str!("update.rs"), include_str!("edit.rs"), include_str!("video.rs"), include_str!("tracks.rs"),
         ];
         let mut n = 0;
         for s in src {
