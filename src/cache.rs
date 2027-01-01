@@ -38,6 +38,8 @@ pub struct State {
     pub want_full: Option<PathBuf>,
     /// Beim schnellen Durchfahren lohnt Vorausladen nicht, dann zaehlt nur das aktuelle Bild.
     pub only_current: bool,
+    /// Ein Ordner beginnt mit einem Video, das gerade startet. Nachbarn zu dekodieren naehme ihm jetzt nur Decoder und Festplatte weg.
+    pub starting: bool,
     pub slots: HashMap<PathBuf, Slot>,
     full_loading: bool,
     /// Plaetze der moeglichen HDR-Bilder in der Liste.
@@ -117,7 +119,7 @@ impl State {
     fn next_job(&mut self) -> Option<(Item, Job)> {
         self.evict();
         let mut used: usize = 0;
-        let count = if self.only_current { 1 } else { ORDER.len() };
+        let count = if self.only_current || self.starting { 1 } else { ORDER.len() };
         for (n, &o) in ORDER.iter().enumerate().take(count) {
             let Some(it) = self.at(o).cloned() else { continue };
             let hdr = it.kind == Kind::Image && crate::hdr::likely(&it.path);
@@ -152,7 +154,7 @@ impl State {
                 _ => {}
             }
         }
-        if self.hdr_busy || self.only_current || self.hdr.is_empty() {
+        if self.hdr_busy || self.only_current || self.starting || self.hdr.is_empty() {
             return None;
         }
         // Solange das aktuelle Bild nicht fertig ist, haette es sonst Konkurrenz.
@@ -326,6 +328,15 @@ mod tests {
         finish(&mut st, "0.jxr".into(), Job::Screen);
         assert!(st.next_job().is_some_and(|j| j.0.path == PathBuf::from("5.jxr") && j.1 == Job::Screen));
         assert!(st.next_job().is_none());
+    }
+
+    #[test]
+    fn startendes_video_hat_vorrang() {
+        let mut st = state(300, &[40]);
+        st.starting = true;
+        assert_eq!(run(&mut st).len(), 1);
+        st.starting = false;
+        assert!(run(&mut st).len() > 1);
     }
 
     #[test]

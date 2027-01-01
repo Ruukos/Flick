@@ -215,11 +215,13 @@ struct App {
     video_lost: u32,
     gen: usize,
     open_video_at: Option<Instant>,
-    /// Zweiter Versuch fuer dieses Video, auf einem anderen Weg.
-    again: bool,
+    /// So oft ist das Oeffnen dieses Videos schon gescheitert.
+    tries: usize,
     /// Grund, warum das Video nicht laeuft.
     why: String,
     last_nav: Option<Instant>,
+    /// Letzter Ordnerwechsel, solange seitdem nicht geblaettert wurde.
+    entered: Option<Instant>,
     anim: (usize, Instant),
     zoom: f32,
     /// Ziel von Zoom und Verschiebung. zoom und pan gleiten in step_zoom dorthin.
@@ -508,9 +510,11 @@ impl App {
         let mut st = self.cache.st.lock().unwrap();
         st.dir = 1;
         st.want_full = None;
+        st.starting = first.kind == Kind::Video;
         drop(st);
         self.set_list(list);
         self.enter();
+        self.entered = Some(Instant::now());
     }
 
     fn set_list(&mut self, list: Vec<Item>) {
@@ -762,6 +766,7 @@ impl App {
         let now = Instant::now();
         let fast = self.last_nav.is_some_and(|t| now - t < Duration::from_millis(250));
         self.last_nav = Some(now);
+        self.entered = None;
         self.nav_logged = false;
         self.keep_place();
         self.video = None;
@@ -769,7 +774,7 @@ impl App {
         self.seek = None;
         self.vsurf = None;
         self.failed = false;
-        self.again = false;
+        self.tries = 0;
         self.empty = false;
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
@@ -849,7 +854,7 @@ impl App {
         self.open_video_at = None;
         let mgr = self.video_manager();
         match mgr.and_then(|mgr| Video::open(
-            &mgr, self.hwnd, &self.path, self.gen, self.gain(), self.muted, self.repeat, self.again,
+            &mgr, self.hwnd, &self.path, self.gen, self.gain(), self.muted, self.repeat, self.tries % 2 == 1,
         )) {
             Ok(mut v) => {
                 // Immer bestimmen: Die Option laesst sich auch waehrend des Videos einschalten.
@@ -872,26 +877,37 @@ impl App {
         place::set(key, at, v.duration());
     }
 
-    /// Ein Video laesst sich nicht oeffnen. Erst der zweite Versuch zaehlt: Die Datei kann gerade noch geschrieben werden,
-    /// oder Windows kommt mit ihrem Pfad nicht zurecht.
+    /// Ein Video laesst sich nicht oeffnen. Das kann voruebergehen: Die Datei wird noch kopiert oder geladen, oder
+    /// direkt nach einem Ordnerwechsel sind Decoder belegt. Deshalb folgen weitere Versuche, ab dem zweiten mit Meldung.
     fn video_trouble(&mut self, code: u32) {
-        if !self.again && self.video.as_ref().is_none_or(|v| !v.ready) {
-            self.again = true;
-            (self.video, self.tracks, self.seek) = (None, None, None);
-            // Spaete Meldungen des ersten Versuchs sollen den zweiten nicht stoeren.
-            self.gen += 1;
-            self.open_video_at = Some(Instant::now() + Duration::from_millis(300));
-            return;
+        let started = self.vsurf.is_some();
+        self.tries += 1;
+        if started || self.tries == 2 {
+            self.video_failed();
+            self.explain(code);
         }
-        self.video_failed();
+        (self.video, self.tracks, self.seek) = (None, None, None);
+        let wait = RETRY.get(self.tries - 1).filter(|_| !started);
+        let Some(&ms) = wait else { return };
+        if self.tries == 3 {
+            // Vielleicht liegt es am Grafikgeraet fuer Videos, dann hilft ein neues.
+            self.gfx.video = None;
+        }
+        // Spaete Meldungen dieses Versuchs sollen den naechsten nicht stoeren.
+        self.gen += 1;
+        self.open_video_at = Some(Instant::now() + Duration::from_millis(ms));
+    }
+
+    /// Ergaenzt die Meldung um den Grund, sobald er bekannt ist.
+    fn explain(&mut self, code: u32) {
         self.why = format!("{} 0x{code:08X}", tr("Fehler"));
-        let (hwnd, gen, path, error) = (self.hwnd.0 as usize, self.gen, self.path.clone(), self.why.clone());
+        let (hwnd, path, error) = (self.hwnd.0 as usize, self.path.clone(), self.why.clone());
         std::thread::spawn(move || {
             let Some(t) = video::diagnose(&path) else { return };
             log(|| format!("{}: {t}", path.display()));
-            let p = Box::into_raw(Box::new(format!("{t}\n{error}")));
+            let p = Box::into_raw(Box::new((path, format!("{t}\n{error}"))));
             unsafe {
-                if PostMessageW(Some(HWND(hwnd as _)), WM_WHY, WPARAM(gen), LPARAM(p as isize)).is_err() {
+                if PostMessageW(Some(HWND(hwnd as _)), WM_WHY, WPARAM(0), LPARAM(p as isize)).is_err() {
                     drop(Box::from_raw(p));
                 }
             }
@@ -1113,6 +1129,10 @@ impl App {
             let r = surf.s.update(v);
             log(|| format!("erstes Videobild {w}x{h}: {r:?}"));
             if r.is_ok() {
+                self.failed = false;
+                if self.tries > 0 {
+                    log(|| format!("Video laeuft im Versuch {}", self.tries + 1));
+                }
                 if let Some(to) = self.video.as_mut().and_then(|v| v.resume.take()) {
                     self.toast(format!("{} {}", tr("Weiter bei"), clock(to)));
                 }
@@ -2715,6 +2735,15 @@ impl App {
         }
         self.refresh();
         self.update_video();
+        // Ohne Bild, etwa bei reinem Ton, nach einer Weile trotzdem weiter vorausladen.
+        let opening = self.entered.map_or(Duration::MAX, |t| t.elapsed());
+        let starting = self.kind == Kind::Video && self.vsurf.is_none() && !self.failed && opening < STARTING;
+        if starting {
+            need(STARTING - opening);
+        }
+        if starting != std::mem::replace(&mut self.cache.st.lock().unwrap().starting, starting) && !starting {
+            self.cache.wake();
+        }
         self.update_tracks();
         self.update_anim();
         if self.step_fade() {
@@ -3327,8 +3356,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         WM_READY => app.pull(),
         WM_MEDIA => app.media_event(w.0, l.0 as i32 & 0xffff, (l.0 >> 16) as u32 & 0xff, (l.0 >> 32) as u32),
         WM_WHY => {
-            let t = *Box::from_raw(l.0 as *mut String);
-            if w.0 == app.gen && app.failed {
+            let (path, t) = *Box::from_raw(l.0 as *mut (PathBuf, String));
+            if path == app.path && app.failed {
                 app.why = t;
                 app.dirty = true;
             }
@@ -3424,6 +3453,11 @@ fn successor<'a>(old: &[Item], cur: usize, new: &'a [Item], stat: Option<(u64, u
     let near = || old.iter().skip(cur + 1).chain(old.iter().take(cur).rev()).find_map(|i| at.get(&i.path).copied());
     renamed.or_else(near).or(new.first())
 }
+
+/// Pausen vor den weiteren Versuchen, ein Video zu oeffnen, in Millisekunden.
+const RETRY: [u64; 4] = [300, 700, 2000, 4000];
+/// So lange hat das erste Video eines neuen Ordners hoechstens Vorrang vor dem Vorausladen.
+const STARTING: Duration = Duration::from_millis(1500);
 
 fn post_list(hwnd: usize, gen: usize, v: Vec<Item>) {
     let p = Box::into_raw(Box::new(v));
@@ -3554,9 +3588,10 @@ fn run() -> Result<()> {
             video_lost: 0,
             gen: 0,
             open_video_at: None,
-            again: false,
+            tries: 0,
             why: String::new(),
             last_nav: None,
+            entered: None,
             anim: (0, now),
             zoom: 1.0,
             aim: (1.0, (0.0, 0.0)),
