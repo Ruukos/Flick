@@ -1,6 +1,6 @@
 # Flick
 
-A minimal, fast photo and video viewer for Windows 10/11 (x64). One single file, `flick.exe`, with no installer and no dependencies.
+A minimal, fast photo and video viewer for Windows 10/11 (x64), with a small image editor and a small video editor. No installer and no dependencies.
 
 <!-- screenshots -->
 ![A photo with the gallery at the bottom](docs/gallery.jpg)
@@ -9,6 +9,7 @@ A minimal, fast photo and video viewer for Windows 10/11 (x64). One single file,
 |--|--|
 | ![Folder bar at the left edge](docs/folders.jpg)<br>Folder bar | ![Video with subtitles, timeline and volume slider](docs/video.jpg)<br>Video with subtitles, timeline and volume |
 | ![File name with details](docs/details.jpg)<br>File details | ![Settings window](docs/settings.jpg)<br>Settings |
+| ![Image editor with crop frame and tools](docs/edit-image.jpg)<br>Image editor | ![Video editor with timeline](docs/edit-video.jpg)<br>Video editor |
 
 <sub>The screenshots use the "Accent" background. Sample photos by Aniket Deole, Paul Carmona, Nick Cooper and others, from [Unsplash](https://unsplash.com) and [Pexels](https://www.pexels.com).</sub>
 <!-- /screenshots -->
@@ -17,7 +18,9 @@ A minimal, fast photo and video viewer for Windows 10/11 (x64). One single file,
 
 - Photos and videos in one window: browse a folder with the mouse wheel, close with a middle click
 - No visible controls until you need them: gallery at the bottom, folder bar at the side, file details at the top
+- Edit the current picture or video with a right-click: crop, adjust, cut, join, export
 - HDR pictures (`.jxr`) in real HDR
+- Animated GIF, WebP and PNG
 - Surround sound (Dolby Digital, Dolby Digital Plus, TrueHD, DTS), also on stereo speakers and headphones
 - Subtitles inside video files, with the fonts embedded in `.mkv` files
 - Rules for preferred audio and subtitle tracks, for example always Japanese audio with English subtitles
@@ -27,7 +30,7 @@ A minimal, fast photo and video viewer for Windows 10/11 (x64). One single file,
 
 ## Getting started
 
-Unzip the folder to a permanent location. Then either:
+Unzip the folder to a permanent location and keep the three exe files together. Then either:
 
 - drag a photo, video or folder onto `flick.exe`, or start `flick.exe` and pick a file, or
 - run `Setup.cmd`, click "Set as default" and choose Flick in the Windows settings page that opens. After that, photos and videos open in Flick with a double-click.
@@ -42,7 +45,7 @@ Flick is not code-signed, so Windows may show a "Windows protected your PC" warn
 |--|--|
 | Mouse wheel | next / previous file, the gallery fades in while you scroll |
 | Middle click (outside the gallery) | close |
-| Right-click | menu: edit (if the editors `flick-image.exe` and `flick-video.exe` are next to `flick.exe`), open with, copy file, copy image, show in Explorer, delete, audio track, subtitles, sorting, repeat, mute, full screen, settings |
+| Right-click | menu: edit, open with, copy file, copy image, show in Explorer, delete, audio track, subtitles, sorting, repeat, mute, full screen, settings |
 | Click a gallery thumbnail | jump to that file |
 | Drag the gallery with the left button | flick through it with momentum; the faster the swipe and the larger the folder, the further it goes |
 | Middle click on the gallery | auto-scroll: move the mouse left or right to set speed and direction, click again to stop |
@@ -81,6 +84,16 @@ With "Start videos" set to "Where you left off", Flick remembers the position wh
 All settings are remembered, as well as the size and position of the window.
 
 The window briefly fades in and out when opening and closing, and zooming glides to its target. Both are skipped if animation effects are turned off in Windows.
+
+## Editing
+
+"Edit" at the top of the right-click menu opens the current file in the matching editor, at the same place and size as Flick's window. The editors are programs of their own, so Flick stays fast and keeps working while you edit. Saved files show up in Flick's gallery by themselves.
+
+**Flick Image** (`flick-image.exe`) crops with the mouse, by numbers or to a fixed aspect ratio, straightens, rotates, mirrors and pixelates, and adjusts exposure, brightness, contrast, highlights, shadows, saturation, temperature and sharpness. It saves as JPG, PNG or WebP, or copies the result to the clipboard. [All functions and keys](https://github.com/Ruukos/Flick/blob/main/image/README.md)
+
+**Flick Video** (`flick-video.exe`) trims, cuts out parts, and joins videos that you drop into the window. It saves without re-encoding where the cuts allow it, and asks you otherwise. It can also crop, rotate, change or fade the sound, keep the file below a chosen size such as 10 MB, and export GIF, WebP and APNG. It never overwrites the original. [All functions and keys](https://github.com/Ruukos/Flick/blob/main/video/README.md)
+
+The "Edit" entry only appears if the editor is in the same folder as `flick.exe`. If you don't need an editor, just delete its exe; an update brings it back.
 
 ## Language
 
@@ -142,12 +155,12 @@ HDR pictures in JPEG XR format (`.jxr`, for example HDR screenshots taken by Win
     native/build.sh
     cargo build --release --target x86_64-pc-windows-gnu
 
-`native/build.sh` downloads and builds small static versions of FFmpeg and libass; it needs mingw-w64, nasm, cmake, ninja and pkg-config. The release zip is `flick.exe` plus this readme and `scripts/Setup.cmd`. `tools/backdrop-test` is a separate helper that measures the window backgrounds on a real Windows machine. To measure timings, set the environment variable `FLICK_LOG` to a file path.
+`native/build.sh` downloads and builds small static versions of FFmpeg, libass and libwebp; it needs mingw-w64, nasm, cmake, ninja and pkg-config. The editors are built the same way in the folders `image` and `video`; `video/native/build.sh` also needs meson. The release zip holds the three exe files, this readme, the license files and `scripts/Setup.cmd`. `tools/backdrop-test` is a separate helper that measures the window backgrounds on a real Windows machine. To measure timings, set the environment variable `FLICK_LOG` to a file path.
 
 ## License
 
-[MIT](LICENSE). Third-party notices are in [THIRD-PARTY.txt](THIRD-PARTY.txt).
+[MIT](LICENSE). Third-party notices are in [THIRD-PARTY.txt](THIRD-PARTY.txt); the ones for the editors are in [image](https://github.com/Ruukos/Flick/blob/main/image/THIRD-PARTY.txt) and [video](https://github.com/Ruukos/Flick/blob/main/video/THIRD-PARTY.txt) and, in the release zip, at the end of the same file.
 
 ## If something goes wrong
 
-If Flick crashes or freezes for more than five seconds, it writes `%LOCALAPPDATA%\Flick\crash.txt`. It also keeps a small log of recent sessions in `log.txt` next to it. Both files stay on your PC. They list what the program was doing and the file and folder names it opened. Unregister deletes them. If the connection to the graphics card is lost, Flick restarts itself with the same file.
+If Flick crashes or freezes for more than five seconds, it writes `%LOCALAPPDATA%\Flick\crash.txt`. It also keeps a small log of recent sessions in `log.txt` next to it. The editors do the same in `image-crash.txt`, `image-log.txt`, `video-crash.txt` and `video-log.txt`. All of these files stay on your PC. They list what the program was doing and the file and folder names it opened. Unregister deletes them. If the connection to the graphics card is lost, Flick restarts itself with the same file.
