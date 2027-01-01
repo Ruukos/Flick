@@ -128,7 +128,7 @@ fn drop_files(path: &Path) -> Vec<u8> {
 }
 
 /// Kopiert das Bild in voller Aufloesung. Das Dekodieren laeuft nebenher, das Ergebnis meldet WM_COPIED.
-pub fn copy_image(cache: &'static crate::cache::Cache, path: PathBuf, frame: usize, hwnd: usize) {
+pub fn copy_image(cache: &'static crate::cache::Cache, path: PathBuf, frame: Option<std::sync::Arc<crate::anim::Frame>>, hwnd: usize) {
     let busy = Busy::new();
     std::thread::spawn(move || {
         let r = unsafe {
@@ -136,8 +136,9 @@ pub fn copy_image(cache: &'static crate::cache::Cache, path: PathBuf, frame: usi
             Decoder::new(&cache.dev)
                 .and_then(|d| d.pixels(&path, Kind::Image, cache.screen, true))
                 .and_then(|mut r| {
-                    if frame < r.frames.len() {
-                        r.px = std::mem::take(&mut r.frames[frame].pixels);
+                    // Bei Animationen das gerade gezeigte Bild.
+                    if let Some(f) = frame.filter(|f| f.px.len() == r.px.len()) {
+                        r.px = f.px.clone();
                     }
                     put(&[(CF_DIB, dib(&r))])
                 })
@@ -290,7 +291,7 @@ mod tests {
     fn dib_ist_aufrecht_und_deckend() {
         // 2x1: links rot, rechts halb durchsichtiges Schwarz (vormultipliziert)
         let px = vec![0, 0, 255, 255, 0, 0, 0, 128];
-        let raw = |orient| Raw { px: px.clone(), w: 2, h: 1, full_w: 2, full_h: 1, orient, frames: vec![], hdr: None };
+        let raw = |orient| Raw { px: px.clone(), w: 2, h: 1, full_w: 2, full_h: 1, orient, moving: None, hdr: None };
         let b = dib(&raw(1));
         assert_eq!(b.len(), 40 + 8);
         assert_eq!(&b[40..46], [0, 0, 255, 127, 127, 127]);

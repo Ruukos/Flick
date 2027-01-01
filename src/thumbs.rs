@@ -280,7 +280,7 @@ unsafe fn from_shell(path: &Path, size: u32) -> Result<Raw> {
         px.chunks_exact_mut(4).for_each(|p| p[3] = 255);
     }
     let (w, h) = (w as u32, h as u32);
-    Ok(Raw { px, w, h, full_w: w, full_h: h, orient: 1, frames: vec![], hdr: None })
+    Ok(Raw { px, w, h, full_w: w, full_h: h, orient: 1, moving: None, hdr: None })
 }
 
 /// Schneidet mittig ein Quadrat aus und verkleinert es per Flaechenmittelung.

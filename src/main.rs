@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 //! Flick: Foto- und Video-Viewer. Mausrad blaettert, Mittelklick schliesst.
+mod anim;
 mod backdrop;
 mod cache;
 mod clip;
@@ -145,6 +146,15 @@ struct Gfx {
 }
 
 /// Aktuell gezeichnetes Bild, bleibt stehen bis das naechste fertig ist.
+struct Anim {
+    player: anim::Player,
+    /// Das gezeigte Bild, None solange es noch das erste ist.
+    now: Option<Arc<anim::Frame>>,
+    ms: u32,
+    last: bool,
+    since: Instant,
+}
+
 struct Shown {
     path: PathBuf,
     pic: Arc<Picture>,
@@ -223,7 +233,8 @@ struct App {
     last_nav: Option<Instant>,
     /// Letzter Ordnerwechsel, solange seitdem nicht geblaettert wurde.
     entered: Option<Instant>,
-    anim: (usize, Instant),
+    /// Laufende Animation.
+    anim: Option<Anim>,
     zoom: f32,
     /// Ziel von Zoom und Verschiebung. zoom und pan gleiten in step_zoom dorthin.
     aim: (f32, (f32, f32)),
@@ -776,6 +787,7 @@ impl App {
         self.vsurf = None;
         self.failed = false;
         self.tries = 0;
+        self.anim = None;
         self.empty = false;
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
@@ -803,18 +815,19 @@ impl App {
         let slot = self.cache.st.lock().unwrap().slots.get(&self.path).cloned();
         match slot {
             Some(Slot::Ready(pic) | Slot::Quick(Some(pic))) => {
-                if self.shown.as_ref().is_some_and(|s| s.path == self.path && Arc::ptr_eq(&s.pic, &pic)) {
+                if self.shown.as_ref().is_some_and(|s| s.path == self.path && Arc::ptr_eq(&s.pic, &pic)) && (pic.moving.is_none() || self.anim.is_some()) {
                     return;
                 }
                 // Eine schon einmal gezeigte Animation wieder beim ersten Bild beginnen.
-                if let Some(f) = pic.frames.first() {
-                    let px = f.pixels.as_ptr() as _;
-                    unsafe { self.gfx.ctx.UpdateSubresource(&pic.tex, 0, None, px, pic.w * 4, 0) };
+                self.anim = None;
+                if let Some((f, first)) = &pic.moving {
+                    unsafe { self.gfx.ctx.UpdateSubresource(&pic.tex, 0, None, first.px.as_ptr() as _, pic.w * 4, 0) };
+                    let player = anim::Player::start(self.path.clone(), *f);
+                    self.anim = Some(Anim { player, now: None, ms: first.ms, last: false, since: Instant::now() });
                 }
                 match bitmap_from(&self.gfx.d2d, &pic.tex, self.kind == Kind::Video) {
                     Ok(bmp) => {
                         self.shown = Some(Shown { path: self.path.clone(), pic, bmp });
-                        self.anim = (0, Instant::now());
                         self.failed = false;
                     }
                     Err(_) => self.failed = true,
@@ -1196,21 +1209,28 @@ impl App {
         unsafe { d.DrawBitmap(&s.bmp, Some(&r), self.opacity, mode, None, None) };
     }
 
-    fn update_anim(&mut self) {
-        let Some(s) = &self.shown else { return };
-        let n = s.pic.frames.len();
-        if n < 2 || self.anim.1.elapsed() < Duration::from_millis(s.pic.frames[self.anim.0].delay_ms as u64) {
-            return;
+    /// Zeigt das naechste Bild einer Animation, wenn es Zeit ist. Liefert, wann wieder nachzusehen ist.
+    fn update_anim(&mut self) -> Option<Duration> {
+        let (s, a) = (self.shown.as_ref()?, self.anim.as_mut()?);
+        if a.last && !self.repeat || a.player.over() {
+            return None;
         }
-        if self.anim.0 + 1 == n && !self.repeat {
-            return;
+        let d = Duration::from_millis(a.ms as u64);
+        if let Some(left) = d.checked_sub(a.since.elapsed()).filter(|l| !l.is_zero()) {
+            return Some(left);
         }
-        let i = (self.anim.0 + 1) % n;
-        self.anim = (i, Instant::now());
-        unsafe {
-            self.gfx.ctx.UpdateSubresource(&s.pic.tex, 0, None, s.pic.frames[i].pixels.as_ptr() as _, s.pic.w * 4, 0);
+        // Kommt das Auspacken nicht nach, laeuft die Animation langsamer.
+        let Some(f) = a.player.next() else { return Some(Duration::from_millis(3)) };
+        // Im Takt bleiben, aber nach einer Pause nichts aufholen.
+        let now = Instant::now();
+        a.since = if now - a.since < d + Duration::from_millis(40) { a.since + d } else { now };
+        (a.ms, a.last) = (f.ms, f.last);
+        if f.px.len() == s.pic.w as usize * s.pic.h as usize * 4 {
+            unsafe { self.gfx.ctx.UpdateSubresource(&s.pic.tex, 0, None, f.px.as_ptr() as _, s.pic.w * 4, 0) };
+            self.dirty = true;
         }
-        self.dirty = true;
+        a.now = Some(f);
+        Some(Duration::from_millis(a.ms as u64).saturating_sub(a.since.elapsed()).max(Duration::from_millis(1)))
     }
 
     /// Kann die Ebene mit vollem Helligkeitsumfang benutzt werden?
@@ -2412,7 +2432,7 @@ impl App {
                 self.toast(if ok.is_ok() { tr("Datei kopiert").into() } else { tr("Kopieren fehlgeschlagen").into() });
             }
             CMD_COPY_IMAGE => {
-                clip::copy_image(self.cache, self.path.clone(), self.anim.0, self.hwnd.0 as usize);
+                clip::copy_image(self.cache, self.path.clone(), self.anim.as_ref().and_then(|a| a.now.clone()), self.hwnd.0 as usize);
                 return;
             }
             CMD_SETTINGS => {
@@ -2756,7 +2776,7 @@ impl App {
             self.cache.wake();
         }
         self.update_tracks();
-        self.update_anim();
+        let anim = self.update_anim();
         if self.step_fade() {
             need(Duration::ZERO);
         }
@@ -2787,11 +2807,8 @@ impl App {
                 self.dirty = true;
             }
         }
-        if let Some(s) = self.shown.as_ref().filter(|s| s.pic.frames.len() > 1) {
-            let d = Duration::from_millis(s.pic.frames[self.anim.0].delay_ms as u64);
-            if self.repeat || self.anim.0 + 1 < s.pic.frames.len() {
-                need(d.saturating_sub(self.anim.1.elapsed()).max(Duration::from_millis(1)));
-            }
+        if let Some(d) = anim {
+            need(d);
         }
         if let Some((_, t)) = &self.toast {
             let left = Duration::from_millis(1100).saturating_sub(t.elapsed());
@@ -3614,7 +3631,7 @@ fn run() -> Result<()> {
             why: String::new(),
             last_nav: None,
             entered: None,
-            anim: (0, now),
+            anim: None,
             zoom: 1.0,
             aim: (1.0, (0.0, 0.0)),
             aim_at: Instant::now(),

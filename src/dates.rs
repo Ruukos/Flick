@@ -53,7 +53,7 @@ pub fn read(p: &Path) -> Option<u64> {
     match ext.as_str() {
         "mp4" | "m4v" | "mov" | "3gp" | "3g2" => mp4(p),
         "jpg" | "jpeg" | "jpe" | "jfif" => exif(&head(p, 128 << 10)?),
-        "png" | "gif" | "bmp" | "dib" | "ico" | "dds" | "mkv" | "webm" | "avi" | "wmv" | "asf" | "mpg" | "mpeg"
+        "png" | "apng" | "gif" | "bmp" | "dib" | "ico" | "dds" | "mkv" | "webm" | "avi" | "wmv" | "asf" | "mpg" | "mpeg"
         | "ts" | "m2ts" | "mts" => None,
         _ => exif(&head(p, 256 << 10)?).or_else(|| from_windows(p)),
     }

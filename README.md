@@ -121,7 +121,7 @@ Acrylic, Transparent, Black or Accent. "Accent" is a solid dark background with 
 
 ## Formats
 
-Flick uses the decoders built into Windows. JPEG, PNG, GIF (animated), BMP, TIFF, ICO, H.264, WMV and others always work. HEIC, HEVC, AV1, WebP, AVIF, JPEG XL and camera RAW need the matching extension from the Microsoft Store; many of them are preinstalled. Animated WebP only shows the first frame.
+Flick uses the decoders built into Windows. JPEG, PNG, GIF, BMP, TIFF, ICO, H.264, WMV and others always work. HEIC, HEVC, AV1, WebP, AVIF, JPEG XL and camera RAW need the matching extension from the Microsoft Store; many of them are preinstalled. Animated GIF, PNG (APNG) and WebP play in full length and loop while "Repeat" is on; for animated WebP no extension is needed.
 
 If a video does not play, Flick names the reason: the video format and the extension that is usually missing, or that the file is damaged, empty or cannot be opened. Opening a folder from the folder bar starts with its first file in the current sorting, which can be a video.
 

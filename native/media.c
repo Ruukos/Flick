@@ -1,5 +1,7 @@
 // Duenne Schicht ueber FFmpeg (Datei lesen, Ton dekodieren) und libass (Untertitel zeichnen).
 // Lesen darf nur ein Thread. fm_render und fm_abort duerfen von anderen Threads kommen.
+#include <webp/decode.h>
+#include <webp/demux.h>
 #include <windows.h>
 #include <stdint.h>
 #include <ass/ass.h>
@@ -439,3 +441,31 @@ int fm_inflate(const uint8_t *in, unsigned n, uint8_t *out, unsigned size, unsig
     inflateEnd(&z);
     return r == Z_STREAM_END && got == size && crc32(0, out, size) == crc ? 0 : -1;
 }
+
+// ---------- Animiertes WebP ----------
+
+void *fm_webp_open(const uint8_t *d, size_t n, int *w, int *h, int *count) {
+    WebPAnimDecoderOptions o;
+    WebPAnimInfo i;
+    WebPData data = {d, n};
+    if (!WebPAnimDecoderOptionsInit(&o)) return NULL;
+    o.color_mode = MODE_bgrA;
+    o.use_threads = 1;
+    WebPAnimDecoder *a = WebPAnimDecoderNew(&data, &o);
+    if (a && !WebPAnimDecoderGetInfo(a, &i)) {
+        WebPAnimDecoderDelete(a);
+        a = NULL;
+    }
+    if (a) *w = i.canvas_width, *h = i.canvas_height, *count = i.frame_count;
+    return a;
+}
+
+int fm_webp_next(void *a, const uint8_t **px, int *end) {
+    uint8_t *p;
+    if (!WebPAnimDecoderGetNext(a, &p, end)) return 0;
+    *px = p;
+    return 1;
+}
+
+void fm_webp_rewind(void *a) { WebPAnimDecoderReset(a); }
+void fm_webp_close(void *a) { WebPAnimDecoderDelete(a); }

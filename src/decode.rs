@@ -1,5 +1,6 @@
 #![allow(non_upper_case_globals)]
 //! Bild-Dekodierung (WIC), Video-Standbild (Media Foundation), Upload auf die GPU.
+use crate::anim;
 use crate::hdr;
 use crate::shell::{is_raw, Kind};
 use std::path::Path;
@@ -15,13 +16,6 @@ use windows::Win32::System::Com::*;
 
 /// Groesste Texturkante, die D3D11-Hardware garantiert.
 const MAX_TEX: u32 = 16384;
-/// Obergrenze fuer alle Einzelbilder einer GIF-Animation im RAM.
-const MAX_ANIM_BYTES: usize = 768 << 20;
-
-pub struct Frame {
-    pub pixels: Vec<u8>,
-    pub delay_ms: u32,
-}
 
 /// Ein fertig dekodiertes, auf der GPU liegendes Bild.
 pub struct Picture {
@@ -34,7 +28,8 @@ pub struct Picture {
     pub full_h: u32,
     /// EXIF-Orientierung 1..8, wird erst beim Zeichnen per Matrix angewendet.
     pub orient: u8,
-    pub frames: Vec<Frame>,
+    /// Bei Animationen das erste Bild, denn die Textur zeigt spaeter andere.
+    pub moving: Option<(anim::Format, anim::Frame)>,
     /// Dasselbe Bild mit vollem Helligkeitsumfang und dessen hellster Wert.
     pub hdr: Option<(ID3D11Texture2D, f32)>,
 }
@@ -47,7 +42,8 @@ pub struct Raw {
     pub full_w: u32,
     pub full_h: u32,
     pub orient: u8,
-    pub frames: Vec<Frame>,
+    /// px ist das erste Bild einer Animation und so viele ms zu sehen.
+    pub moving: Option<(anim::Format, u32)>,
     pub hdr: Option<hdr::Halves>,
 }
 
@@ -56,7 +52,7 @@ impl Picture {
         self.w >= self.full_w.min(MAX_TEX) || self.h >= self.full_h.min(MAX_TEX)
     }
     pub fn bytes(&self) -> usize {
-        self.w as usize * self.h as usize * 4 * (1 + self.frames.len() + if self.hdr.is_some() { 2 } else { 0 })
+        self.w as usize * self.h as usize * 4 * (1 + self.moving.is_some() as usize + if self.hdr.is_some() { 2 } else { 0 })
     }
 }
 
@@ -108,7 +104,8 @@ impl Decoder {
             }
             None => None,
         };
-        Ok(Picture { tex, w: r.w, h: r.h, full_w: r.full_w, full_h: r.full_h, orient: r.orient, frames: r.frames, hdr })
+        let moving = r.moving.map(|(f, ms)| (f, anim::Frame { px: r.px, ms, last: false }));
+        Ok(Picture { tex, w: r.w, h: r.h, full_w: r.full_w, full_h: r.full_h, orient: r.orient, moving, hdr })
     }
 
     pub fn pixels(&self, path: &Path, kind: Kind, screen: (u32, u32), full: bool) -> Result<Raw> {
@@ -202,6 +199,14 @@ impl Decoder {
         }
     }
 
+    /// Erstes Bild einer Animation.
+    fn first(&self, path: &Path, f: anim::Format) -> Result<Raw> {
+        let mut s = anim::Source::open(path, f, &self.wic)?;
+        let (w, h) = (s.w, s.h);
+        let a = s.next().ok_or(Error::from(E_FAIL))?;
+        Ok(Raw { px: a.px, w, h, full_w: w, full_h: h, orient: 1, moving: (!a.last).then_some((f, a.ms)), hdr: None })
+    }
+
     fn file(&self, path: &Path) -> Result<IWICBitmapDecoder> {
         unsafe {
             if crate::long::is_long(path) {
@@ -214,11 +219,17 @@ impl Decoder {
 
     fn image(&self, path: &Path, screen: (u32, u32), full: bool) -> Result<Raw> {
         unsafe {
-            let dec = self.file(path)?;
-            let container = dec.GetContainerFormat()?;
-            if container == GUID_ContainerFormatGif && dec.GetFrameCount()? > 1 {
-                return self.gif(&dec);
+            if let Some(r) = anim::probe(path).and_then(|f| self.first(path, f).ok()) {
+                return Ok(r);
             }
+            let dec = match self.file(path) {
+                // Flick kann WebP auch selbst lesen, falls Windows die Erweiterung dafuer fehlt.
+                Err(e) if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("webp")) => {
+                    return self.first(path, anim::Format::Webp).map_err(|_| e);
+                }
+                d => d?,
+            };
+            let container = dec.GetContainerFormat()?;
             let frame = dec.GetFrame(0)?;
             let mut src: IWICBitmapSource = frame.cast()?;
             // Kamera-RAW: die eingebettete Vorschau ist um Groessenordnungen schneller.
@@ -270,7 +281,7 @@ impl Decoder {
                     let t2 = t.elapsed();
                     let px = hdr::to_sdr(&hdr, w);
                     crate::log(|| format!("JXR: entpackt {t1:?}, gelesen {:?}, umgerechnet {:?}", t2 - t1, t.elapsed() - t2));
-                    return Ok(Raw { px, w, h, full_w, full_h, orient, frames: vec![], hdr: Some(hdr) });
+                    return Ok(Raw { px, w, h, full_w, full_h, orient, moving: None, hdr: Some(hdr) });
                 }
             }
 
@@ -299,7 +310,7 @@ impl Decoder {
             let (w, h) = target;
             let mut px = vec![0u8; w as usize * h as usize * 4];
             conv.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
-            Ok(Raw { px, w, h, full_w, full_h, orient, frames: vec![], hdr: None })
+            Ok(Raw { px, w, h, full_w, full_h, orient, moving: None, hdr: None })
         }
     }
 
@@ -338,7 +349,7 @@ impl Decoder {
             }
             let (buf, w, h) = self.jxr_scaled(&frame, l, (full_w / 4, full_h / 4))?;
             let hdr = hdr::read(&buf, l, (w, h), (w, h));
-            Raw { px: hdr::to_sdr(&hdr, w), w, h, full_w, full_h, orient: orientation(&frame), frames: vec![], hdr: Some(hdr) }
+            Raw { px: hdr::to_sdr(&hdr, w), w, h, full_w, full_h, orient: orientation(&frame), moving: None, hdr: Some(hdr) }
         };
         let p = self.picture(raw).ok()?;
         crate::log(|| format!("JXR: Schnellfassung {}x{} in {:?}", p.w, p.h, t.elapsed()));
@@ -417,74 +428,6 @@ impl Decoder {
     }
 
     /// Setzt alle Einzelbilder eines GIFs zu vollstaendigen Bildern zusammen.
-    unsafe fn gif(&self, dec: &IWICBitmapDecoder) -> Result<Raw> {
-        let n = dec.GetFrameCount()?;
-        let g = dec.GetMetadataQueryReader().ok();
-        let first = dec.GetFrame(0)?;
-        let (mut fw, mut fh) = (0, 0);
-        first.GetSize(&mut fw, &mut fh)?;
-        let w = g.as_ref().and_then(|g| meta_u32(g, w!("/logscrdesc/Width"))).filter(|&v| v > 0).unwrap_or(fw);
-        let h = g.as_ref().and_then(|g| meta_u32(g, w!("/logscrdesc/Height"))).filter(|&v| v > 0).unwrap_or(fh);
-        let row = w as usize * 4;
-        let size = row * h as usize;
-        if size > MAX_ANIM_BYTES {
-            return Err(E_OUTOFMEMORY.into());
-        }
-        let mut canvas = vec![0u8; size];
-        let mut frames = Vec::new();
-        for i in 0..n {
-            if (frames.len() + 1) * size > MAX_ANIM_BYTES {
-                break;
-            }
-            let Ok(f) = dec.GetFrame(i) else { break };
-            let m = f.GetMetadataQueryReader().ok();
-            let get = |k: PCWSTR| m.as_ref().and_then(|m| meta_u32(m, k)).unwrap_or(0);
-            let (left, top) = (get(w!("/imgdesc/Left")) as usize, get(w!("/imgdesc/Top")) as usize);
-            let delay = get(w!("/grctlext/Delay")) * 10;
-            let disposal = get(w!("/grctlext/Disposal"));
-            let (mut iw, mut ih) = (0, 0);
-            f.GetSize(&mut iw, &mut ih)?;
-            let conv = self.wic.CreateFormatConverter()?;
-            conv.Initialize(
-                &f,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeCustom,
-            )?;
-            let (iw, ih) = (iw as usize, ih as usize);
-            let mut px = vec![0u8; iw * ih * 4];
-            if conv.CopyPixels(std::ptr::null(), iw as u32 * 4, &mut px).is_err() {
-                break;
-            }
-            let backup = (disposal == 3).then(|| canvas.clone());
-            let cw = iw.min((w as usize).saturating_sub(left));
-            let ch = ih.min((h as usize).saturating_sub(top));
-            for y in 0..ch {
-                let d = &mut canvas[(top + y) * row + left * 4..][..cw * 4];
-                let s = &px[y * iw * 4..][..cw * 4];
-                for (d, s) in d.chunks_exact_mut(4).zip(s.chunks_exact(4)) {
-                    if s[3] != 0 {
-                        d.copy_from_slice(s);
-                    }
-                }
-            }
-            // Browser behandeln 0 und 10 ms ebenfalls als 100 ms.
-            frames.push(Frame { pixels: canvas.clone(), delay_ms: if delay <= 10 { 100 } else { delay } });
-            if let Some(b) = backup {
-                canvas = b;
-            } else if disposal == 2 {
-                for y in 0..ch {
-                    canvas[(top + y) * row + left * 4..][..cw * 4].fill(0);
-                }
-            }
-        }
-        let f0 = frames.first().ok_or(Error::from(E_FAIL))?;
-        let px = f0.pixels.clone();
-        Ok(Raw { px, w, h, full_w: w, full_h: h, orient: 1, frames, hdr: None })
-    }
-
     /// Erstes Bild eines Videos, damit beim Scrollen sofort etwas zu sehen ist.
     fn poster(&self, path: &Path, screen: (u32, u32)) -> Result<Raw> {
         ensure_mf();
@@ -575,7 +518,7 @@ impl Decoder {
                 sc.CopyPixels(std::ptr::null(), tw * 4, &mut px)?;
                 px.chunks_exact_mut(4).for_each(|p| p[3] = 255);
             }
-            Ok(Raw { px, w: tw, h: th, full_w: fw, full_h: fh, orient, frames: vec![], hdr: None })
+            Ok(Raw { px, w: tw, h: th, full_w: fw, full_h: fh, orient, moving: None, hdr: None })
         }
     }
 }

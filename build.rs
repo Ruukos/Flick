@@ -5,7 +5,7 @@ fn main() {
     let dir = std::env::var("FLICK_NATIVE").unwrap_or_else(|_| format!("{}/native/out", std::env::var("CARGO_MANIFEST_DIR").unwrap()));
     println!("cargo:rerun-if-changed={dir}/lib/libflickmedia.a");
     println!("cargo:rustc-link-search=native={dir}/lib");
-    for l in ["flickmedia", "ass", "avformat", "avcodec", "swresample", "avutil", "harfbuzz", "fribidi", "freetype", "z"] {
+    for l in ["flickmedia", "ass", "avformat", "avcodec", "swresample", "avutil", "harfbuzz", "fribidi", "freetype", "webpdemux", "webpdecoder", "z"] {
         println!("cargo:rustc-link-lib=static={l}");
     }
     for l in ["gdi32", "user32", "ole32", "bcrypt"] {

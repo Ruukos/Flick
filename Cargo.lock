@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "flick"
-version = "0.20.0-test3"
+version = "0.20.0-test4"
 dependencies = [
  "windows",
  "windows-core",
