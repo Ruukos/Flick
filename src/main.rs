@@ -13,6 +13,7 @@ mod hdr;
 mod info;
 mod keys;
 mod lang;
+mod long;
 mod panel;
 mod place;
 mod setup;
@@ -903,7 +904,7 @@ impl App {
         self.why = format!("{} 0x{code:08X}", tr("Fehler"));
         let (hwnd, path, error) = (self.hwnd.0 as usize, self.path.clone(), self.why.clone());
         std::thread::spawn(move || {
-            let Some(t) = video::diagnose(&path) else { return };
+            let Some(t) = video::diagnose(&path, code) else { return };
             log(|| format!("{}: {t}", path.display()));
             let p = Box::into_raw(Box::new((path, format!("{t}\n{error}"))));
             unsafe {
@@ -3483,7 +3484,7 @@ fn run() -> Result<()> {
             _ => {}
         }
         let Some(path) = arg.map(PathBuf::from).or_else(shell::pick_file) else { return Ok(()) };
-        let path = std::path::absolute(&path).unwrap_or(path);
+        let path = long::written_out(std::path::absolute(&path).unwrap_or(path));
         let sort = setting(&SORTS, w!("Sort"));
         let desc = shell::get_setting(w!("Descending"), 1) != 0;
         let first = if path.is_dir() {

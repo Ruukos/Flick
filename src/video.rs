@@ -1,6 +1,7 @@
 //! Videowiedergabe mit der in Windows eingebauten, hardwarebeschleunigten Media Engine.
 use crate::decode::{ensure_mf, wide};
 use crate::lang::tr;
+use crate::long;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::core::*;
@@ -68,13 +69,12 @@ impl Video {
             v.engine.SetMuted(muted)?;
             v.engine.SetLoop(repeat)?;
             v.engine.SetAutoPlay(true)?;
-            let w = wide(path);
-            if stream {
-                // Windows bekommt nur die Endung zu sehen, mit Sonderzeichen im Pfad hat es so nichts zu tun.
-                let s = MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, PCWSTR(w.as_ptr()))?;
-                let ext = path.extension().unwrap_or_default().to_string_lossy();
-                v.engine.cast::<IMFMediaEngineEx>()?.SetSourceFromByteStream(&s, &BSTR::from(format!("video.{ext}")))?;
+            if stream || long::is_long(path) {
+                // Windows bekommt nur die Endung zu sehen, mit Laenge und Sonderzeichen des Pfads hat es so nichts zu tun.
+                let (s, name) = long::bytes(path)?;
+                v.engine.cast::<IMFMediaEngineEx>()?.SetSourceFromByteStream(&s, &name)?;
             } else {
+                let w = wide(path);
                 v.engine.SetSource(&BSTR::from_wide(&w[..w.len() - 1]))?;
             }
             Ok(v)
@@ -292,11 +292,14 @@ impl Drop for Lock {
 }
 
 /// Warum Windows ein Video nicht abspielt, soweit es sich herausfinden laesst.
-pub fn diagnose(path: &Path) -> Option<String> {
+pub fn diagnose(path: &Path, code: u32) -> Option<String> {
     match std::fs::File::open(path).and_then(|f| f.metadata()) {
         Err(e) => return Some(format!("{} {e}", tr("Die Datei lässt sich nicht öffnen:"))),
         Ok(m) if m.len() == 0 => return Some(tr("Die Datei ist leer.").into()),
         _ => {}
+    }
+    if blocked(code) {
+        return Some(format!("{} {}", tr("Die Datei lässt sich nicht öffnen:"), HRESULT(code as i32).message()));
     }
     let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
     match crate::tracks::video_codec(path) {
@@ -308,6 +311,12 @@ pub fn diagnose(path: &Path) -> Option<String> {
         }
         Err(_) => None,
     }
+}
+
+/// Windows kam gar nicht erst an die Datei, mit ihrem Format hat der Fehler also nichts zu tun.
+fn blocked(code: u32) -> bool {
+    // Datei oder Pfad nicht gefunden, kein Zugriff, in Benutzung, gesperrt, Netzwerkpfad, ungueltiger oder zu langer Name
+    code >> 16 == 0x8007 && [2, 3, 5, 32, 33, 53, 67, 123, 161, 206].contains(&(code & 0xFFFF))
 }
 
 fn codec_hint(codec: &str) -> String {

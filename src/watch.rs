@@ -42,7 +42,7 @@ impl Watch {
 
     fn with(dir: &Path, send: impl Fn() + Send + 'static) -> Result<Watch> {
         let stop = Arc::new(Stop(unsafe { CreateEventW(None, true, false, None)? }));
-        let (s, d) = (stop.clone(), HSTRING::from(dir));
+        let (s, d) = (stop.clone(), HSTRING::from(crate::long::exact(dir).as_path()));
         std::thread::spawn(move || {
             if let Err(e) = run(&d, &s, send) {
                 crate::log(|| format!("Ordner wird nicht beobachtet: {e}"));

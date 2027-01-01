@@ -194,7 +194,7 @@ fn mp4(p: &Path) -> Option<u64> {
 
 fn from_windows(p: &Path) -> Option<u64> {
     unsafe {
-        let w = wide(p);
+        let w = wide(&crate::long::brief(p));
         let i: IShellItem2 = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
         i.GetFileTime(&PKEY_Photo_DateTaken).ok().map(ticks).filter(|&t| t > 0)
     }

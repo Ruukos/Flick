@@ -289,7 +289,7 @@ pub fn register() {
 
 /// Oeffnet den Ordner im Explorer und markiert die Datei.
 pub fn reveal(p: &Path) {
-    let p = wide(p);
+    let p = wide(&crate::long::brief(p));
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let pidl = ILCreateFromPathW(PCWSTR(p.as_ptr()));

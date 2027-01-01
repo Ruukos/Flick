@@ -202,15 +202,19 @@ impl Decoder {
         }
     }
 
+    fn file(&self, path: &Path) -> Result<IWICBitmapDecoder> {
+        unsafe {
+            if crate::long::is_long(path) {
+                return self.wic.CreateDecoderFromStream(&crate::long::stream(path)?, std::ptr::null(), WICDecodeMetadataCacheOnDemand);
+            }
+            let p = wide(path);
+            self.wic.CreateDecoderFromFilename(PCWSTR(p.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)
+        }
+    }
+
     fn image(&self, path: &Path, screen: (u32, u32), full: bool) -> Result<Raw> {
         unsafe {
-            let wp = wide(path);
-            let dec = self.wic.CreateDecoderFromFilename(
-                PCWSTR(wp.as_ptr()),
-                None,
-                GENERIC_READ,
-                WICDecodeMetadataCacheOnDemand,
-            )?;
+            let dec = self.file(path)?;
             let container = dec.GetContainerFormat()?;
             if container == GUID_ContainerFormatGif && dec.GetFrameCount()? > 1 {
                 return self.gif(&dec);
@@ -324,8 +328,7 @@ impl Decoder {
     pub fn quick(&self, path: &Path) -> Option<Picture> {
         let t = std::time::Instant::now();
         let raw = unsafe {
-            let wp = wide(path);
-            let dec = self.wic.CreateDecoderFromFilename(PCWSTR(wp.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+            let dec = self.file(path).ok()?;
             let frame = dec.GetFrame(0).ok()?;
             let l = hdr::Layout::of(&frame.GetPixelFormat().ok()?)?;
             let (mut full_w, mut full_h) = (0, 0);
@@ -490,8 +493,7 @@ impl Decoder {
             MFCreateAttributes(&mut a, 1)?;
             let a: IMFAttributes = a.ok_or(Error::from(E_FAIL))?;
             a.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
-            let wp = wide(path);
-            let rd = MFCreateSourceReaderFromURL(PCWSTR(wp.as_ptr()), &a)?;
+            let rd = crate::long::reader(path, Some(&a))?;
             let vs = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
             rd.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
             rd.SetStreamSelection(vs, true)?;

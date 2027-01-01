@@ -1,11 +1,10 @@
 //! Angaben zur gezeigten Datei fuer das Feld unter dem Dateinamen.
-use crate::decode::{ensure_mf, wide};
+use crate::decode::ensure_mf;
 use crate::lang::{german, tr};
 use crate::shell::{Item, Kind};
 use crate::{clock, dates};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use windows::core::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
 
@@ -94,9 +93,8 @@ pub fn brightness(peak: f32, shown: bool) -> Line {
 
 fn video(path: &Path, bytes: u64, v: &mut Vec<Line>) {
     ensure_mf();
-    let w = wide(path);
     unsafe {
-        let Ok(r) = MFCreateSourceReaderFromURL(PCWSTR(w.as_ptr()), None) else { return };
+        let Ok(r) = crate::long::reader(path, None) else { return };
         let source = MF_SOURCE_READER_MEDIASOURCE.0 as u32;
         let len = r.GetPresentationAttribute(source, &MF_PD_DURATION).ok().and_then(|p| u64::try_from(&p).ok());
         let secs = len.unwrap_or(0) as f64 / 1e7;

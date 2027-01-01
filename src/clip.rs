@@ -265,7 +265,7 @@ pub unsafe fn open_with(i: usize) -> Result<()> {
         Some((o.path.clone(), o.apps.as_ref()?.get(i)?.clone()))
     });
     let (path, app) = found.ok_or(Error::from(E_FAIL))?;
-    let p = wide(&path);
+    let p = wide(&crate::long::brief(&path));
     let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(p.as_ptr()), None)?;
     let data: IDataObject = item.BindToHandler(None, &BHID_DataObject)?;
     app.Invoke(&data)
@@ -273,7 +273,7 @@ pub unsafe fn open_with(i: usize) -> Result<()> {
 
 /// Der Windows-Dialog mit allen Programmen.
 pub unsafe fn open_dialog(hwnd: HWND, path: &Path) -> Result<()> {
-    let p = wide(path);
+    let p = wide(&crate::long::brief(path));
     let info = OPENASINFO { pcszFile: PCWSTR(p.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_EXEC };
     SHOpenWithDialog(Some(hwnd), &info)
 }

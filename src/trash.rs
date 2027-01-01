@@ -1,6 +1,7 @@
 //! Loescht Dateien in den Papierkorb, auf Wunsch mit Rueckfrage.
 use crate::clip;
 use crate::decode::wide;
+use crate::long;
 use crate::lang::tr;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -69,7 +70,7 @@ fn run(hwnd: usize, path: PathBuf, work: impl FnOnce(HWND, &Path) -> Outcome + S
 
 fn remove(hwnd: HWND, path: &Path, bin: bool) -> Outcome {
     wait_free(path);
-    let mut from = wide(path);
+    let mut from = wide(&long::brief(path));
     // Die Liste der Dateien endet mit einer zweiten Null.
     from.push(0);
     let mut flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT;
@@ -99,7 +100,7 @@ fn remove(hwnd: HWND, path: &Path, bin: bool) -> Outcome {
 /// Netzlaufwerke und USB-Sticks haben keinen Papierkorb.
 fn has_bin(path: &Path) -> bool {
     const FIXED: u32 = 3;
-    let p = wide(path);
+    let p = wide(&long::brief(path));
     let mut root = [0u16; 512];
     unsafe {
         GetVolumePathNameW(PCWSTR(p.as_ptr()), &mut root).is_ok() && GetDriveTypeW(PCWSTR(root.as_ptr())) == FIXED

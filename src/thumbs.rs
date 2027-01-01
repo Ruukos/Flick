@@ -252,7 +252,7 @@ fn outward(len: usize, cur: usize, k: usize) -> usize {
 }
 
 unsafe fn from_shell(path: &Path, size: u32) -> Result<Raw> {
-    let p = wide(path);
+    let p = wide(&crate::long::brief(path));
     let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(p.as_ptr()), None)?;
     let s = (size * 3 / 2) as i32;
     let hb = f.GetImage(SIZE { cx: s, cy: s }, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK)?;
