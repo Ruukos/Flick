@@ -180,7 +180,7 @@ HDR pictures in JPEG XR format (`.jxr`, for example HDR screenshots taken by Win
 
 ### Why it is fast
 
-- Decoding runs in parallel with window and GPU startup.
+- Decoding runs in parallel with window and GPU startup. A video opens alongside them too, and neighboring files are only prepared once it plays.
 - JPEGs are scaled down to screen size while they are being decompressed; full resolution is only loaded when you zoom in.
 - Up to 8 files ahead in the scroll direction are kept ready on the GPU, for videos the first frame.
 - Gallery thumbnails for the whole folder are prepared in the background as soon as the gallery is used, and stay in memory (up to 192 MB). Very large folders keep the area around the current file.
