@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::core::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -50,6 +50,28 @@ pub struct Video {
 
 struct SendEngine(IMFMediaEngine);
 unsafe impl Send for SendEngine {}
+
+/// Alles fuer das erste Video, angelegt neben Fenster und Oberflaeche statt danach.
+pub struct Early {
+    pub gpu: Gpu,
+    pub video: Result<Video>,
+}
+unsafe impl Send for Early {}
+
+impl Early {
+    /// `hwnd` wartet, bis es das Fenster gibt.
+    pub fn start(path: std::path::PathBuf, gen: usize, vol: f64, muted: bool, repeat: bool, hwnd: impl FnOnce() -> usize + Send + 'static) -> std::thread::JoinHandle<Result<Early>> {
+        std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            ensure_mf();
+            crate::log(|| "Media Foundation bereit".into());
+            let gpu = Gpu::early()?;
+            let video = Video::open(&gpu.mgr, HWND(hwnd() as _), &path, gen, vol, muted, repeat, false);
+            crate::log(|| format!("Video vorab geoeffnet, Fehler: {:?}", video.as_ref().err()));
+            Ok(Early { gpu, video })
+        })
+    }
+}
 
 impl Video {
     pub fn open(mgr: &IMFDXGIDeviceManager, hwnd: HWND, path: &Path, gen: usize, vol: f64, muted: bool, repeat: bool, stream: bool) -> Result<Self> {
@@ -156,6 +178,19 @@ pub struct Gpu {
 unsafe impl Send for Gpu {}
 
 impl Gpu {
+    /// Ohne auf das Geraet der Oberflaeche zu warten. Vor der Benutzung muss `fits` zustimmen.
+    fn early() -> Result<Gpu> {
+        let (dev, ctx) = device(None)?;
+        let g = Gpu::with(dev, ctx, true)?;
+        crate::log(|| "Video-Geraet vorab bereit".into());
+        Ok(g)
+    }
+
+    /// Kann die Oberflaeche Bilder dieses Geraets benutzen?
+    pub fn fits(&self, main: &ID3D11Device) -> bool {
+        shares(&self.dev, &self.ctx, main).is_ok()
+    }
+
     pub fn new(main: &ID3D11Device) -> Result<Gpu> {
         let t = std::time::Instant::now();
         let (dev, ctx, own) = match separate(main) {
@@ -165,12 +200,17 @@ impl Gpu {
                 (main.clone(), unsafe { main.GetImmediateContext()? }, false)
             }
         };
+        let g = Gpu::with(dev, ctx, own)?;
+        crate::log(|| format!("Video-Geraet bereit in {:?}, eigenes: {own}", t.elapsed()));
+        Ok(g)
+    }
+
+    fn with(dev: ID3D11Device, ctx: ID3D11DeviceContext, own: bool) -> Result<Gpu> {
         ensure_mf();
         let (mut token, mut mgr) = (0, None);
         unsafe { MFCreateDXGIDeviceManager(&mut token, &mut mgr)? };
         let mgr: IMFDXGIDeviceManager = mgr.ok_or(Error::from(E_FAIL))?;
         unsafe { mgr.ResetDevice(&dev, token)? };
-        crate::log(|| format!("Video-Geraet bereit in {:?}, eigenes: {own}", t.elapsed()));
         Ok(Gpu { dev, ctx, own, mgr })
     }
 
@@ -189,22 +229,31 @@ impl Gpu {
 }
 
 fn separate(main: &ID3D11Device) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let (dev, ctx) = device(Some(unsafe { &main.cast::<IDXGIDevice>()?.GetAdapter()? }))?;
+    shares(&dev, &ctx, main)?;
+    Ok((dev, ctx))
+}
+
+/// Ohne Angabe die Grafikkarte, die auch die Oberflaeche zuerst versucht.
+fn device(gpu: Option<&IDXGIAdapter>) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     unsafe {
-        let gpu = main.cast::<IDXGIDevice>()?.GetAdapter()?;
         let (mut dev, mut ctx) = (None, None);
         let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        D3D11CreateDevice(
-            &gpu, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx),
-        )?;
+        let kind = if gpu.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
+        D3D11CreateDevice(gpu, kind, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
         let (dev, ctx) = (dev.ok_or(Error::from(E_FAIL))?, ctx.ok_or(Error::from(E_FAIL))?);
         let _ = ctx.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
-        // Nur benutzen, wenn das Teilen hier wirklich klappt.
-        let s = Surface::shared(&dev, &ctx, main, 16, 16)?;
-        for l in s.locks.iter().flat_map(|l| [&l.0, &l.1]) {
-            drop(Lock::get(l).ok_or(Error::from(E_FAIL))?);
-        }
         Ok((dev, ctx))
     }
+}
+
+/// Nur benutzen, wenn das Teilen hier wirklich klappt.
+fn shares(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, main: &ID3D11Device) -> Result<()> {
+    let s = Surface::shared(dev, ctx, main, 16, 16)?;
+    for l in s.locks.iter().flat_map(|l| [&l.0, &l.1]) {
+        drop(Lock::get(l).ok_or(Error::from(E_FAIL))?);
+    }
+    Ok(())
 }
 
 fn texture(dev: &ID3D11Device, w: u32, h: u32, misc: u32) -> Result<ID3D11Texture2D> {

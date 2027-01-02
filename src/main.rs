@@ -95,6 +95,8 @@ const FADE_OUT: f32 = 0.11;
 /// Die Videowiedergabe braucht laenger zum Anlaufen als ein Foto zum Dekodieren.
 const WAIT_IMAGE: Duration = Duration::from_millis(400);
 const WAIT_VIDEO: Duration = Duration::from_millis(900);
+/// Kennzahl der ersten gezeigten Datei, siehe App::gen.
+const FIRST: usize = 1;
 const CURSOR_HIDE: Duration = Duration::from_millis(1200);
 
 /// Zaehlt Neustarts nach verlorener Grafikverbindung.
@@ -142,6 +144,8 @@ struct Gfx {
     /// Erst beim ersten Video angelegt, damit Fotos nicht darauf warten.
     video: Option<video::Gpu>,
     video_soon: Option<std::thread::JoinHandle<Result<video::Gpu>>>,
+    /// Das erste Video beim Programmstart, es oeffnet sich neben dem Fenster.
+    early: Option<std::thread::JoinHandle<Result<video::Early>>>,
     dev: ID3D11Device,
 }
 
@@ -416,7 +420,7 @@ impl Gfx {
             let brush = d2d.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let text = text_format(&dwrite, dpi)?;
-            let mut g = Gfx { target: None, dcomp, alpha, ctx, d2d, swap, brush, text, dwrite, video: None, video_soon: None, dev };
+            let mut g = Gfx { target: None, dcomp, alpha, ctx, d2d, swap, brush, text, dwrite, video: None, video_soon: None, early: None, dev };
             g.make_target()?;
             Ok(g)
         }
@@ -846,7 +850,7 @@ impl App {
 
     /// Legt das Grafikgeraet fuer Videos nebenbei an, bevor das erste gebraucht wird.
     fn prepare_video(&mut self) {
-        if self.gfx.video.is_none() && self.gfx.video_soon.is_none() {
+        if self.gfx.video.is_none() && self.gfx.video_soon.is_none() && self.gfx.early.is_none() {
             let dev = self.gfx.dev.clone();
             self.gfx.video_soon = Some(std::thread::spawn(move || unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -864,8 +868,44 @@ impl App {
         self.gfx.video.as_ref().map(|v| v.mgr.clone()).ok_or(Error::from(E_FAIL))
     }
 
+    /// Uebernimmt das beim Programmstart geoeffnete Video, falls es noch das richtige ist.
+    fn take_early(&mut self) -> Option<Video> {
+        let t = self.gfx.early.take()?;
+        let wanted = self.gen == FIRST && self.tries == 0;
+        // Gilt auch fuer seine Meldungen, falls es gleich verworfen wird.
+        self.gen += 1;
+        let early = t.join().ok()?;
+        let early = early.map_err(|e| log(|| format!("Video vorab: {e}"))).ok()?;
+        if !early.gpu.fits(&self.gfx.dev) {
+            log(|| "Video vorab: andere Grafikkarte als die Oberflaeche".into());
+            return None;
+        }
+        self.gfx.video = Some(early.gpu);
+        let v = early.video.ok().filter(|_| wanted)?;
+        self.gen = FIRST;
+        Some(v)
+    }
+
+    /// Meldungen koennen schon gekommen sein, bevor jemand zugehoert hat.
+    fn catch_up(&mut self) {
+        let Some(v) = &self.video else { return };
+        let (error, state) = unsafe { (v.engine.GetError(), v.engine.GetReadyState()) };
+        if let Ok(e) = error {
+            let (kind, code) = unsafe { (e.GetErrorCode() as u32, e.GetExtendedErrorCode().err().map_or(0, |e| e.code().0 as u32)) };
+            self.media_event(self.gen, MF_MEDIA_ENGINE_EVENT_ERROR.0, kind, code);
+        } else if state >= MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA.0 as u16 {
+            self.media_event(self.gen, MF_MEDIA_ENGINE_EVENT_LOADEDDATA.0, 0, 0);
+        }
+    }
+
     fn start_video(&mut self) {
         self.open_video_at = None;
+        if let Some(mut v) = self.take_early() {
+            v.key = place::key(&self.path);
+            v.resume = v.key.filter(|_| self.resume).and_then(place::get);
+            self.video = Some(v);
+            return self.catch_up();
+        }
         let mgr = self.video_manager();
         match mgr.and_then(|mgr| Video::open(
             &mgr, self.hwnd, &self.path, self.gen, self.gain(), self.muted, self.repeat, self.tries % 2 == 1,
@@ -2148,8 +2188,7 @@ impl App {
 
     /// Das Ohr hoert logarithmisch: quadratisch umgerechnet verteilt sich der Regler gleichmaessig.
     fn gain(&self) -> f64 {
-        // Stumm heisst auch wirklich 0, statt sich nur auf SetMuted zu verlassen.
-        if self.muted { 0.0 } else { (self.volume as f64 / 100.0).powi(2) }
+        loudness(self.volume, self.muted)
     }
 
     fn over_volume(&self, x: i32, y: i32) -> bool {
@@ -2750,10 +2789,17 @@ impl App {
         let mut wait: Option<Duration> = None;
         let mut need = |d: Duration| wait = Some(wait.map_or(d, |w| w.min(d)));
 
+        // Schon weitergeblaettert: nicht im Verborgenen spielen lassen.
+        if self.open_video_at.is_none() && self.gfx.early.as_ref().is_some_and(|e| e.is_finished()) {
+            drop(self.take_early());
+        }
         if let Some(t) = self.open_video_at {
             if now >= t && video::closing() && now - t < Duration::from_secs(2) {
                 // Erst das alte Video ganz beenden: beide teilen sich die GPU.
                 need(Duration::from_millis(4));
+            } else if now >= t && self.gfx.early.as_ref().is_some_and(|e| !e.is_finished()) {
+                // Nicht darauf warten, sonst bliebe auch das Standbild aus.
+                need(Duration::from_millis(3));
             } else if now >= t {
                 self.start_video();
             } else {
@@ -2964,6 +3010,11 @@ fn glide(zoom: f32, pan: Pan, aim: (f32, Pan), dt: f32) -> (f32, Pan) {
     let new = zoom * (left * a).exp();
     let f = if left.abs() < 5e-4 { a } else { (new - zoom) / (aim.0 - zoom) };
     (new, (pan.0 + off.0 * f, pan.1 + off.1 * f))
+}
+
+/// Stumm heisst auch wirklich 0, statt sich nur auf SetMuted zu verlassen.
+fn loudness(volume: u32, muted: bool) -> f64 {
+    if muted { 0.0 } else { (volume as f64 / 100.0).powi(2) }
 }
 
 /// Zeit als 1:05 oder 1:02:05.
@@ -3559,6 +3610,11 @@ fn run() -> Result<()> {
 
         // Ab hier wird dekodiert, parallel zur Fenster- und GPU-Initialisierung.
         let cache = Cache::start(first.clone(), screen);
+        let volume = shell::get_setting(w!("Volume"), 100).min(100);
+        let muted = shell::get_setting(w!("Muted"), 0) != 0;
+        let repeat = shell::get_setting(w!("Repeat"), 1) != 0;
+        let early = (first.kind == Kind::Video)
+            .then(|| video::Early::start(first.path.clone(), FIRST, loudness(volume, muted), muted, repeat, || *cache.hwnd.wait()));
 
         let inst: HINSTANCE = GetModuleHandleW(None)?.into();
         let wc = WNDCLASSEXW {
@@ -3590,7 +3646,8 @@ fn run() -> Result<()> {
         let at = mon.0 as isize;
         let hdr_folder = hdr::likely(&first.path);
         let hdr_check = hdr_folder.then(|| std::thread::spawn(move || (at, hdr::monitor_on(HMONITOR(at as _)))));
-        let gfx = Gfx::new(cache, hwnd, w as u32, h as u32, dpi)?;
+        let mut gfx = Gfx::new(cache, hwnd, w as u32, h as u32, dpi)?;
+        gfx.early = early;
         let list = Arc::new(vec![first.clone()]);
         let back = setting(&BACKDROPS, w!("Background"));
         let mut acrylic = None;
@@ -3650,9 +3707,9 @@ fn run() -> Result<()> {
             last_step: Instant::now(),
             wheel_seek: None,
             timeline: false,
-            volume: shell::get_setting(w!("Volume"), 100).min(100),
-            muted: shell::get_setting(w!("Muted"), 0) != 0,
-            repeat: shell::get_setting(w!("Repeat"), 1) != 0,
+            volume,
+            muted,
+            repeat,
             dirty: true,
             first_present: false,
             nav_logged: true,
@@ -3703,6 +3760,8 @@ fn run() -> Result<()> {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
         (*app).enter();
         (*app).last_nav = None;
+        // Wie nach einem Ordnerwechsel: Nachbarn erst laden, wenn das Video laeuft.
+        (*app).entered = Some(Instant::now());
 
         let timer = CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)
             .or_else(|_| CreateWaitableTimerExW(None, None, 0, TIMER_ALL_ACCESS.0))?;
@@ -3792,6 +3851,9 @@ fn main() {
         crash::write(&i.to_string());
     }));
     crash::install();
+    if let Some(d) = crash::age() {
+        log(|| format!("Windows brauchte {d:.0} ms bis hierher"));
+    }
     update::clean();
     let r = run();
     clip::finish();

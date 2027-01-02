@@ -140,6 +140,20 @@ pub fn remove() {
     }
 }
 
+/// Millisekunden seit dem Anlegen des Prozesses. Der Anfang, in dem Windows die Exe laedt und prueft, fehlt sonst im Protokoll.
+pub fn age() -> Option<f64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    let mut t = [FILETIME::default(); 4];
+    let [born, a, b, c] = &mut t;
+    let now = unsafe {
+        GetProcessTimes(GetCurrentProcess(), born, a, b, c).ok()?;
+        GetSystemTimePreciseAsFileTime()
+    };
+    let n = |t: &FILETIME| (t.dwHighDateTime as i64) << 32 | t.dwLowDateTime as i64;
+    Some((n(&now) - n(&t[0])) as f64 / 10_000.0)
+}
+
 /// Protokoll der letzten Starts, faengt ab 1 MB von vorn an.
 pub fn log_file() -> Option<std::fs::File> {
     use std::io::Write;

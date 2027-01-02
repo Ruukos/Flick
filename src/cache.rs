@@ -21,6 +21,9 @@ const BUDGET: usize = 640 << 20;
 /// gibt es von jedem eine Schnellfassung in einem Viertel der Aufloesung (0,07 s).
 const HDR_BUDGET: usize = 512 << 20;
 
+/// So viele Standbilder von Nachbarvideos entstehen hoechstens gleichzeitig.
+const VIDEOS: usize = 2;
+
 #[derive(Clone)]
 pub enum Slot {
     Loading,
@@ -46,6 +49,8 @@ pub struct State {
     hdr: Vec<usize>,
     /// Ein HDR-Bild wird gerade ganz entpackt.
     hdr_busy: bool,
+    /// So viele Standbilder von Videos sind gerade in Arbeit.
+    video_busy: usize,
     /// So viele Schnellfassungen sind gerade in Arbeit.
     quick_busy: usize,
 }
@@ -136,7 +141,11 @@ impl State {
                     self.hdr_busy = true;
                     return Some((it, Job::Screen));
                 }
+                // Auf einem Rechner mit 16 Kernen dauerte ein Standbild allein 0,2 s, acht zugleich je 0,8 s, und das
+                // gezeigte Video kam kaum voran.
+                None if it.kind == Kind::Video && n > 0 && self.video_busy >= VIDEOS => {}
                 None if n < 4 || used < BUDGET => {
+                    self.video_busy += (it.kind == Kind::Video) as usize;
                     self.slots.insert(it.path.clone(), Slot::Loading);
                     return Some((it, Job::Screen));
                 }
@@ -172,8 +181,9 @@ impl State {
 
 impl Cache {
     pub fn start(first: Item, screen: (u32, u32)) -> &'static Cache {
+        let starting = first.kind == Kind::Video;
         let c: &'static Cache = Box::leak(Box::new(Cache {
-            st: Mutex::new(State { list: vec![first], dir: 1, ..Default::default() }),
+            st: Mutex::new(State { list: vec![first], dir: 1, starting, ..Default::default() }),
             cv: Condvar::new(),
             dev: OnceLock::new(),
             hwnd: OnceLock::new(),
@@ -234,6 +244,10 @@ impl Cache {
                 st.hdr_busy = false;
                 self.cv.notify_all();
             }
+            if item.kind == Kind::Video && job == Job::Screen {
+                st.video_busy -= 1;
+                self.cv.notify_all();
+            }
             match r {
                 Ok(p) => {
                     st.slots.insert(item.path.clone(), Slot::Ready(Arc::new(p)));
@@ -281,6 +295,7 @@ mod tests {
             st.slots.insert(path, Slot::Quick(None));
         } else {
             st.hdr_busy &= !crate::hdr::likely(&path);
+            st.video_busy -= (path.extension().is_some_and(|e| e == "mp4")) as usize;
             st.slots.insert(path, Slot::Failed);
         }
     }
@@ -327,6 +342,22 @@ mod tests {
         finish(&mut st, "5.jxr".into(), Job::Quick);
         finish(&mut st, "0.jxr".into(), Job::Screen);
         assert!(st.next_job().is_some_and(|j| j.0.path == PathBuf::from("5.jxr") && j.1 == Job::Screen));
+        assert!(st.next_job().is_none());
+    }
+
+    #[test]
+    fn standbilder_von_nachbarvideos_nacheinander() {
+        let mut st = state(30, &[]);
+        for (i, it) in st.list.iter_mut().enumerate() {
+            *it = Item { path: format!("{i}.mp4").into(), kind: Kind::Video, ..it.clone() };
+        }
+        let first: Vec<_> = std::iter::from_fn(|| st.next_job()).map(|j| j.0.path.display().to_string()).collect();
+        assert_eq!(first, ["0.mp4", "1.mp4"]);
+        // Das gezeigte Video wartet auf keinen Platz.
+        finish(&mut st, "0.mp4".into(), Job::Screen);
+        st.next_job().unwrap();
+        st.cur = 20;
+        assert!(st.next_job().is_some_and(|j| j.0.path == PathBuf::from("20.mp4")));
         assert!(st.next_job().is_none());
     }
 
